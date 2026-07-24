@@ -1,0 +1,58 @@
+# Prerequisites
+*.d
+
+# Compiled Object files
+*.slo
+*.lo
+*.o
+*.obj
+
+# Precompiled Headers
+*.gch
+*.pch
+
+# Compiled Dynamic libraries
+*.so
+*.dylib
+*.dll
+
+# Fortran module files
+*.mod
+*.smod
+
+# Compiled Static libraries
+*.lai
+*.la
+*.a
+*.lib
+
+# Executables
+*.exe
+*.out
+*.app
+
+# CMake build trees
+/build/
+/build-*/
+/cmake-build-*/
+
+# Locally built vendored dependencies
+/external/cusz/build-cuda/
+
+# FTK is fetched and built by scripts/bootstrap_and_build.sh
+/external/ftk/
+
+# CUDA profiler and benchmark artifacts
+/artifacts/
+*.nsys-rep
+*.ncu-rep
+*.sqlite
+
+# Generated codec data
+/data/*.cucpsz
+/data/*_M_pos.dat
+/data/*_M_sid.dat
+/data/*_M_type.dat
+
+# Editor and OS metadata
+.DS_Store

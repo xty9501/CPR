@@ -1,0 +1,482 @@
+#include "cucpsz_online_2d_format.hpp"
+#include "gpu_ans_bridge.hpp"
+#include "gpu_huffman_bridge.hpp"
+#include "online_cp_kernels.cuh"
+
+#include <cub/cub.cuh>
+#include <cuda_runtime.h>
+
+#include <array>
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+void check_cuda(cudaError_t status, const char* operation)
+{
+    if (status != cudaSuccess) {
+        throw std::runtime_error(
+            std::string(operation) + ": " + cudaGetErrorString(status));
+    }
+}
+
+struct HostOnlinePayload {
+    CucpszOnlineHeader header{};
+    CucpszCodec codec = CucpszCodec::Ans;
+    size_t r1 = 0;
+    size_t r2 = 0;
+    size_t n = 0;
+    std::array<std::vector<uint8_t>, 4> blobs;
+    std::vector<float> raw_u;
+    std::vector<float> raw_v;
+};
+
+HostOnlinePayload read_online_file(const char* filename)
+{
+    FILE* file = fopen(filename, "rb");
+    if (!file) throw std::runtime_error(std::string("Cannot open ") + filename);
+    HostOnlinePayload payload;
+    auto read_exact = [&](void* output, size_t bytes, const char* label) {
+        if (bytes != 0 && fread(output, 1, bytes, file) != bytes) {
+            throw std::runtime_error(std::string("Cannot read ") + label);
+        }
+    };
+    try {
+        read_exact(&payload.header, sizeof(payload.header), "online header");
+        if (!online_header_has_valid_magic(payload.header) ||
+            payload.header.version != kOnlineFormatVersion ||
+            payload.header.quant_radius != kOnlineQuantRadius ||
+            !online_anchor_stride_is_valid(payload.header.anchor_stride)) {
+            throw std::runtime_error("Unsupported online .cucpsz header");
+        }
+        if (payload.header.r1 == 0 || payload.header.r2 == 0 ||
+            payload.header.r1 > SIZE_MAX / payload.header.r2 ||
+            payload.header.r1 > SIZE_MAX || payload.header.r2 > SIZE_MAX) {
+            throw std::runtime_error("Invalid online .cucpsz dimensions");
+        }
+        payload.r1 = static_cast<size_t>(payload.header.r1);
+        payload.r2 = static_cast<size_t>(payload.header.r2);
+        payload.n = payload.r1 * payload.r2;
+        payload.codec = static_cast<CucpszCodec>(payload.header.codec);
+        if (payload.header.codec != static_cast<uint32_t>(CucpszCodec::Huffman) &&
+            payload.header.codec != static_cast<uint32_t>(CucpszCodec::Ans)) {
+            throw std::runtime_error("Unsupported online entropy codec");
+        }
+        if (payload.header.raw_special_count > payload.n) {
+            throw std::runtime_error("Invalid online raw special count");
+        }
+        for (int i = 0; i < 4; ++i) {
+            if (payload.header.blob_len[i] == 0 ||
+                payload.header.blob_len[i] > SIZE_MAX) {
+                throw std::runtime_error("Invalid online codec blob length");
+            }
+            payload.blobs[i].resize(static_cast<size_t>(payload.header.blob_len[i]));
+            read_exact(payload.blobs[i].data(), payload.blobs[i].size(), "online codec blob");
+        }
+        const size_t raw_count = static_cast<size_t>(payload.header.raw_special_count);
+        payload.raw_u.resize(raw_count);
+        payload.raw_v.resize(raw_count);
+        read_exact(payload.raw_u.data(), raw_count * sizeof(float), "online raw U");
+        read_exact(payload.raw_v.data(), raw_count * sizeof(float), "online raw V");
+        if (fgetc(file) != EOF) throw std::runtime_error("Trailing bytes in online .cucpsz file");
+        fclose(file);
+        return payload;
+    }
+    catch (...) {
+        fclose(file);
+        throw;
+    }
+}
+
+struct OnlineDecompressionWorkspace {
+    const HostOnlinePayload& payload;
+    size_t word_count;
+    size_t scan_temp_bytes = 0;
+    cudaStream_t stream = nullptr;
+    uint16_t* d_q_u = nullptr;
+    uint16_t* d_q_v = nullptr;
+    uint8_t* d_eb_u = nullptr;
+    uint8_t* d_eb_v = nullptr;
+    uint32_t* d_raw_mask = nullptr;
+    uint32_t* d_word_offsets = nullptr;
+    uint64_t* d_actual_raw_count = nullptr;
+    float* d_raw_u = nullptr;
+    float* d_raw_v = nullptr;
+    float* d_u = nullptr;
+    float* d_v = nullptr;
+    void* d_scan_temp = nullptr;
+    GpuAnsDecodeWorkspace* ans = nullptr;
+    GpuHuffmanDecodeWorkspace* huffman = nullptr;
+    cudaEvent_t stage_start = nullptr;
+    cudaEvent_t stage_stop = nullptr;
+    cudaEvent_t e2e_start = nullptr;
+    cudaEvent_t e2e_stop = nullptr;
+
+    explicit OnlineDecompressionWorkspace(const HostOnlinePayload& input)
+        : payload(input), word_count((input.n + 31) / 32)
+    {
+        if (word_count > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            throw std::overflow_error("Online decode scan exceeds CUB item limit");
+        }
+        try {
+            check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+                       "create online decode stream");
+            check_cuda(cudaMalloc(&d_q_u, payload.n * sizeof(uint16_t)),
+                       "allocate online decoded quant U");
+            check_cuda(cudaMalloc(&d_q_v, payload.n * sizeof(uint16_t)),
+                       "allocate online decoded quant V");
+            check_cuda(cudaMalloc(&d_eb_u, payload.n), "allocate online decoded EB U");
+            check_cuda(cudaMalloc(&d_eb_v, payload.n), "allocate online decoded EB V");
+            check_cuda(cudaMalloc(&d_raw_mask, word_count * sizeof(uint32_t)),
+                       "allocate online decode raw mask");
+            check_cuda(cudaMalloc(&d_word_offsets, word_count * sizeof(uint32_t)),
+                       "allocate online decode raw offsets");
+            check_cuda(cudaMalloc(&d_actual_raw_count, sizeof(uint64_t)),
+                       "allocate online decoded raw count");
+            const size_t raw_capacity =
+                std::max<size_t>(1, payload.header.raw_special_count);
+            check_cuda(cudaMalloc(&d_raw_u, raw_capacity * sizeof(float)),
+                       "allocate online decoded raw U");
+            check_cuda(cudaMalloc(&d_raw_v, raw_capacity * sizeof(float)),
+                       "allocate online decoded raw V");
+            check_cuda(cudaMalloc(&d_u, payload.n * sizeof(float)),
+                       "allocate online recovered U");
+            check_cuda(cudaMalloc(&d_v, payload.n * sizeof(float)),
+                       "allocate online recovered V");
+            check_cuda(cub::DeviceScan::ExclusiveSum(
+                           nullptr, scan_temp_bytes,
+                           d_word_offsets, d_word_offsets,
+                           static_cast<int>(word_count), stream),
+                       "query online decode CUB workspace");
+            check_cuda(cudaMalloc(&d_scan_temp, scan_temp_bytes),
+                       "allocate online decode CUB workspace");
+
+            const size_t raw_count = static_cast<size_t>(payload.header.raw_special_count);
+            if (raw_count != 0) {
+                check_cuda(cudaMemcpyAsync(
+                               d_raw_u, payload.raw_u.data(), raw_count * sizeof(float),
+                               cudaMemcpyHostToDevice, stream),
+                           "upload online raw U");
+                check_cuda(cudaMemcpyAsync(
+                               d_raw_v, payload.raw_v.data(), raw_count * sizeof(float),
+                               cudaMemcpyHostToDevice, stream),
+                           "upload online raw V");
+            }
+            const uint8_t* blob_ptrs[4];
+            size_t blob_lens[4];
+            for (int i = 0; i < 4; ++i) {
+                blob_ptrs[i] = payload.blobs[i].data();
+                blob_lens[i] = payload.blobs[i].size();
+            }
+            if (payload.codec == CucpszCodec::Ans) {
+                ans = create_gpu_ans_decode_workspace(
+                    blob_ptrs, blob_lens, payload.n, true, stream);
+            }
+            else {
+                huffman = create_gpu_huffman_decode_workspace(
+                    blob_ptrs, blob_lens, payload.n, true, stream);
+            }
+            check_cuda(cudaEventCreate(&stage_start), "create online decode stage start");
+            check_cuda(cudaEventCreate(&stage_stop), "create online decode stage stop");
+            check_cuda(cudaEventCreate(&e2e_start), "create online decode E2E start");
+            check_cuda(cudaEventCreate(&e2e_stop), "create online decode E2E stop");
+            check_cuda(cudaStreamSynchronize(stream), "finish online decode preparation");
+        }
+        catch (...) {
+            release();
+            throw;
+        }
+    }
+
+    ~OnlineDecompressionWorkspace() { release(); }
+
+    void release()
+    {
+        if (ans) destroy_gpu_ans_decode_workspace(ans);
+        if (huffman) destroy_gpu_huffman_decode_workspace(huffman);
+        ans = nullptr; huffman = nullptr;
+        if (stage_start) cudaEventDestroy(stage_start);
+        if (stage_stop) cudaEventDestroy(stage_stop);
+        if (e2e_start) cudaEventDestroy(e2e_start);
+        if (e2e_stop) cudaEventDestroy(e2e_stop);
+        stage_start = stage_stop = e2e_start = e2e_stop = nullptr;
+        if (d_scan_temp) cudaFree(d_scan_temp);
+        if (d_v) cudaFree(d_v);
+        if (d_u) cudaFree(d_u);
+        if (d_raw_v) cudaFree(d_raw_v);
+        if (d_raw_u) cudaFree(d_raw_u);
+        if (d_actual_raw_count) cudaFree(d_actual_raw_count);
+        if (d_word_offsets) cudaFree(d_word_offsets);
+        if (d_raw_mask) cudaFree(d_raw_mask);
+        if (d_eb_v) cudaFree(d_eb_v);
+        if (d_eb_u) cudaFree(d_eb_u);
+        if (d_q_v) cudaFree(d_q_v);
+        if (d_q_u) cudaFree(d_q_u);
+        d_scan_temp = nullptr; d_v = d_u = nullptr;
+        d_raw_v = d_raw_u = nullptr; d_actual_raw_count = nullptr;
+        d_word_offsets = d_raw_mask = nullptr; d_eb_v = d_eb_u = nullptr;
+        d_q_v = d_q_u = nullptr;
+        if (stream) cudaStreamDestroy(stream);
+        stream = nullptr;
+    }
+};
+
+int launch_blocks(size_t count, int block_size)
+{
+    if (count == 0) return 0;
+    const size_t blocks = (count + block_size - 1) / block_size;
+    if (blocks > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        throw std::overflow_error("Online decode grid is too large");
+    }
+    return static_cast<int>(blocks);
+}
+
+void decompress_online_gpu(OnlineDecompressionWorkspace& workspace)
+{
+    constexpr int block_size = 256;
+    float codec_ms = 0.0f, special_ms = 0.0f, levels_ms = 0.0f;
+
+    check_cuda(cudaEventRecord(workspace.stage_start, workspace.stream),
+               "record online entropy decode start");
+    if (workspace.payload.codec == CucpszCodec::Ans) {
+        run_gpu_ans_decode_device(
+            workspace.ans, workspace.d_q_u, workspace.d_q_v,
+            workspace.d_eb_u, workspace.d_eb_v);
+    }
+    else {
+        run_gpu_huffman_decode_device(
+            workspace.huffman, workspace.d_q_u, workspace.d_q_v,
+            workspace.d_eb_u, workspace.d_eb_v);
+    }
+    check_cuda(cudaEventRecord(workspace.stage_stop, workspace.stream),
+               "record online entropy decode stop");
+    check_cuda(cudaEventSynchronize(workspace.stage_stop),
+               "finish online entropy decode");
+    if (workspace.payload.codec == CucpszCodec::Ans) {
+        check_gpu_ans_decode_status(workspace.ans);
+    }
+    check_cuda(cudaEventElapsedTime(
+                   &codec_ms, workspace.stage_start, workspace.stage_stop),
+               "measure online entropy decode");
+
+    check_cuda(cudaEventRecord(workspace.stage_start, workspace.stream),
+               "record online special restore start");
+    online_cp::build_raw_mask_and_counts<<<
+        launch_blocks(workspace.word_count, block_size), block_size, 0, workspace.stream>>>(
+        workspace.d_eb_u, workspace.d_eb_v,
+        workspace.d_raw_mask, workspace.d_word_offsets,
+        workspace.payload.n, workspace.word_count);
+    check_cuda(cub::DeviceScan::ExclusiveSum(
+                   workspace.d_scan_temp, workspace.scan_temp_bytes,
+                   workspace.d_word_offsets, workspace.d_word_offsets,
+                   static_cast<int>(workspace.word_count), workspace.stream),
+               "scan online decoded raw-mask words");
+    online_cp::finalize_raw_count<<<1, 1, 0, workspace.stream>>>(
+        workspace.d_raw_mask, workspace.d_word_offsets,
+        workspace.d_actual_raw_count, workspace.word_count);
+    online_cp::scatter_raw_and_land<<<
+        launch_blocks(workspace.payload.n, block_size), block_size, 0, workspace.stream>>>(
+        workspace.d_eb_u, workspace.d_eb_v,
+        workspace.d_raw_mask, workspace.d_word_offsets,
+        workspace.d_raw_u, workspace.d_raw_v,
+        static_cast<size_t>(workspace.payload.header.raw_special_count),
+        workspace.d_u, workspace.d_v, workspace.payload.n);
+    check_cuda(cudaGetLastError(), "launch online special restore");
+    check_cuda(cudaEventRecord(workspace.stage_stop, workspace.stream),
+               "record online special restore stop");
+    check_cuda(cudaEventSynchronize(workspace.stage_stop),
+               "finish online special restore");
+    check_cuda(cudaEventElapsedTime(
+                   &special_ms, workspace.stage_start, workspace.stage_stop),
+               "measure online special restore");
+
+    check_cuda(cudaEventRecord(workspace.stage_start, workspace.stream),
+               "record online hierarchy decode start");
+    const uint32_t anchor_stride = workspace.payload.header.anchor_stride;
+    for (uint32_t step = anchor_stride / 2; step >= 1; step /= 2) {
+        for (online_cp::Phase phase : {
+                 online_cp::Phase::Horizontal,
+                 online_cp::Phase::Vertical,
+                 online_cp::Phase::Center}) {
+            const size_t count =
+                online_cp::phase_rows(workspace.payload.r1, step, phase) *
+                online_cp::phase_cols(workspace.payload.r2, step, phase);
+            if (count != 0) {
+                const unsigned blocks = launch_blocks(count, block_size);
+                if (phase == online_cp::Phase::Horizontal) {
+                    online_cp::decompress_phase<online_cp::Phase::Horizontal><<<
+                        blocks, block_size, 0, workspace.stream>>>(
+                        workspace.d_u, workspace.d_v,
+                        workspace.d_q_u, workspace.d_q_v,
+                        workspace.d_eb_u, workspace.d_eb_v,
+                        workspace.payload.r1, workspace.payload.r2, step);
+                }
+                else if (phase == online_cp::Phase::Vertical) {
+                    online_cp::decompress_phase<online_cp::Phase::Vertical><<<
+                        blocks, block_size, 0, workspace.stream>>>(
+                        workspace.d_u, workspace.d_v,
+                        workspace.d_q_u, workspace.d_q_v,
+                        workspace.d_eb_u, workspace.d_eb_v,
+                        workspace.payload.r1, workspace.payload.r2, step);
+                }
+                else {
+                    online_cp::decompress_phase<online_cp::Phase::Center><<<
+                        blocks, block_size, 0, workspace.stream>>>(
+                        workspace.d_u, workspace.d_v,
+                        workspace.d_q_u, workspace.d_q_v,
+                        workspace.d_eb_u, workspace.d_eb_v,
+                        workspace.payload.r1, workspace.payload.r2, step);
+                }
+                check_cuda(cudaGetLastError(), "launch online decompression phase");
+            }
+        }
+        if (step == 1) break;
+    }
+    check_cuda(cudaEventRecord(workspace.stage_stop, workspace.stream),
+               "record online hierarchy decode stop");
+    check_cuda(cudaEventSynchronize(workspace.stage_stop),
+               "finish online hierarchy decode");
+    check_cuda(cudaEventElapsedTime(
+                   &levels_ms, workspace.stage_start, workspace.stage_stop),
+               "measure online hierarchy decode");
+
+    const float total_ms = codec_ms + special_ms + levels_ms;
+    const double output_gib = workspace.payload.n * 2.0 * sizeof(float) /
+                              (1024.0 * 1024.0 * 1024.0);
+    printf("DECOMPRESS_TIME (GPU kernels only)\n");
+    printf("  %-13s: %8.3f ms  (four online symbol streams)\n",
+           workspace.payload.codec == CucpszCodec::Ans ? "ans" : "huffman", codec_ms);
+    printf("  special_load : %8.3f ms  (raw mask + CUB scan + raw/land scatter)\n",
+           special_ms);
+    printf("  online_levels: %8.3f ms  (hierarchical H/V/center reconstruction)\n",
+           levels_ms);
+    printf("  total        : %8.3f ms  (%.2f GiB/s)\n\n",
+           total_ms, output_gib / (total_ms / 1000.0));
+}
+
+struct OutputTimes {
+    double d2h_seconds = 0.0;
+    double write_seconds = 0.0;
+};
+
+OutputTimes download_and_write_outputs(
+    OnlineDecompressionWorkspace& workspace,
+    const char* output_u, const char* output_v)
+{
+    using Clock = std::chrono::steady_clock;
+    std::vector<float> host_u(workspace.payload.n);
+    std::vector<float> host_v(workspace.payload.n);
+    const auto d2h_start = Clock::now();
+    check_cuda(cudaMemcpy(
+                   host_u.data(), workspace.d_u,
+                   workspace.payload.n * sizeof(float), cudaMemcpyDeviceToHost),
+               "download online recovered U");
+    check_cuda(cudaMemcpy(
+                   host_v.data(), workspace.d_v,
+                   workspace.payload.n * sizeof(float), cudaMemcpyDeviceToHost),
+               "download online recovered V");
+    uint64_t actual_raw_count = 0;
+    check_cuda(cudaMemcpy(
+                   &actual_raw_count, workspace.d_actual_raw_count,
+                   sizeof(actual_raw_count), cudaMemcpyDeviceToHost),
+               "download online decoded raw count");
+    if (actual_raw_count != workspace.payload.header.raw_special_count) {
+        throw std::runtime_error("Decoded online raw count does not match file header");
+    }
+    const auto d2h_stop = Clock::now();
+
+    auto write_field = [&](const char* filename, const std::vector<float>& values) {
+        FILE* file = fopen(filename, "wb");
+        if (!file) throw std::runtime_error(std::string("Cannot create ") + filename);
+        if (fwrite(values.data(), sizeof(float), values.size(), file) != values.size()) {
+            fclose(file);
+            throw std::runtime_error(std::string("Cannot write ") + filename);
+        }
+        if (fclose(file) != 0) throw std::runtime_error("Cannot close recovered output");
+    };
+    write_field(output_u, host_u);
+    write_field(output_v, host_v);
+    const auto write_stop = Clock::now();
+    return {
+        std::chrono::duration<double>(d2h_stop - d2h_start).count(),
+        std::chrono::duration<double>(write_stop - d2h_stop).count()};
+}
+
+}  // namespace
+
+int main(int argc, char** argv)
+{
+    if (argc != 4 && argc != 5) {
+        fprintf(stderr,
+                "Usage: %s input.online.cucpsz U.out V.out [hf|ans]\n", argv[0]);
+        return 1;
+    }
+    using Clock = std::chrono::steady_clock;
+    try {
+        const auto read_start = Clock::now();
+        HostOnlinePayload payload = read_online_file(argv[1]);
+        const auto read_stop = Clock::now();
+        if (argc == 5) {
+            CucpszCodec requested;
+            if (!parse_cucpsz_codec(argv[4], requested) || requested != payload.codec) {
+                throw std::runtime_error("Requested codec does not match online file header");
+            }
+        }
+        printf("Online Decompress: codec=%s r1=%zu r2=%zu anchor=%u raw=%llu\n",
+               cucpsz_codec_name(payload.codec), payload.r1, payload.r2,
+               payload.header.anchor_stride,
+               static_cast<unsigned long long>(payload.header.raw_special_count));
+
+        const auto prepare_start = Clock::now();
+        OnlineDecompressionWorkspace workspace(payload);
+        const auto prepare_stop = Clock::now();
+        check_cuda(cudaEventRecord(workspace.e2e_start, workspace.stream),
+                   "record online decompression E2E start");
+        const auto resident_start = Clock::now();
+        decompress_online_gpu(workspace);
+        check_cuda(cudaEventRecord(workspace.e2e_stop, workspace.stream),
+                   "record online decompression E2E stop");
+        check_cuda(cudaEventSynchronize(workspace.e2e_stop),
+                   "finish online decompression E2E");
+        const auto resident_stop = Clock::now();
+        float resident_event_ms = 0.0f;
+        check_cuda(cudaEventElapsedTime(
+                       &resident_event_ms, workspace.e2e_start, workspace.e2e_stop),
+                   "measure online decompression E2E");
+        const double resident_wall_ms =
+            std::chrono::duration<double, std::milli>(
+                resident_stop - resident_start).count();
+        const double output_gib = payload.n * 2.0 * sizeof(float) /
+                                  (1024.0 * 1024.0 * 1024.0);
+        printf("GPU_RESIDENT_DECOMPRESSION_E2E (no warmup)\n");
+        printf("  boundary   : compressed device segments ready -> recovered U/V ready on GPU\n");
+        printf("  wall       : %8.3f ms  (%.2f GiB/s)\n",
+               resident_wall_ms, output_gib / (resident_wall_ms / 1000.0));
+        printf("  CUDA event : %8.3f ms  (same device-ready boundary)\n\n",
+               resident_event_ms);
+
+        const OutputTimes output_times = download_and_write_outputs(
+            workspace, argv[2], argv[3]);
+        printf("ONLINE_DECOMPRESSION_PREPARE_TIME (excluded from GPU E2E)\n");
+        printf("  file read                 : %.6f s\n",
+               std::chrono::duration<double>(read_stop - read_start).count());
+        printf("  alloc + H2D + codec setup : %.6f s\n",
+               std::chrono::duration<double>(prepare_stop - prepare_start).count());
+        printf("RECOVERED_OUTPUT_TIME (excluded from GPU E2E)\n");
+        printf("  recovered D2H : %.6f s\n", output_times.d2h_seconds);
+        printf("  file write    : %.6f s\n", output_times.write_seconds);
+        printf("Written %s\nWritten %s\n", argv[2], argv[3]);
+        return 0;
+    }
+    catch (const std::exception& error) {
+        fprintf(stderr, "Online decompression failed: %s\n", error.what());
+        return 1;
+    }
+}

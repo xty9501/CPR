@@ -1,0 +1,17 @@
+if(CUCPSZ_BUILD_GPU)
+  function(cucpsz_add_cuda_app target source)
+    add_executable("${target}" "${source}")
+    target_link_libraries("${target}" PRIVATE cucpsz::cuda)
+    install(TARGETS "${target}" RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+  endfunction()
+
+  cucpsz_add_cuda_app(cpszg_2d cpszg_2d.cu)
+  cucpsz_add_cuda_app(cpszg_2d_online cpszg_2d_online.cu)
+  cucpsz_add_cuda_app(decpszg_2d decpszg_2d.cu)
+  cucpsz_add_cuda_app(decpszg_2d_online decpszg_2d_online.cu)
+endif()
+
+add_executable(verify_cpszg_2d verify_cpszg_2d.cpp)
+target_include_directories(verify_cpszg_2d PRIVATE "${PROJECT_SOURCE_DIR}/include")
+target_link_libraries(verify_cpszg_2d PRIVATE FTK::libftk)
+install(TARGETS verify_cpszg_2d RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
