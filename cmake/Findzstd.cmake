@@ -41,6 +41,8 @@ if(NOT zstd_FOUND)
   find_package_handle_standard_args(
     zstd
     REQUIRED_VARS ZSTD_LIBRARY ZSTD_INCLUDE_DIR
+    REASON_FAILURE_MESSAGE
+      "Install the zstd development package or set CUCPSZ_ZSTD_ROOT, ZSTD_ROOT, or zstd_DIR"
   )
 
   if(zstd_FOUND AND NOT TARGET zstd::libzstd_shared)

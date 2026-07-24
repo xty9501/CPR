@@ -28,7 +28,7 @@ The default build requires:
 
 - CMake 3.21 or newer and a C++17 compiler
 - CUDA Toolkit(cuda/12.6)
-- Zstandard
+- Zstandard development package (headers and library)
 - FTK, installed under `external/ftk/install` or specified with
   `CUCPSZ_FTK_ROOT`
 - nvCOMP 5.x, discoverable through `CUCPSZ_NVCOMP_ROOT` or `NVCOMP_ROOT`
@@ -47,6 +47,15 @@ python3 -m pip install --target "$HOME/.local/nvcomp-cu12" \
 The default nvCOMP search also checks
 `$HOME/.local/nvcomp-cu12/nvidia/libnvcomp`.
 
+Install the Zstandard development package with the package manager for your
+system, for example:
+
+```bash
+sudo apt-get install libzstd-dev       # Ubuntu/Debian
+sudo dnf install libzstd-devel         # Fedora/RHEL
+conda install -c conda-forge zstd      # Conda
+```
+
 ## Build
 
 For a one-command setup, the bootstrap script initializes or clones FTK under
@@ -57,14 +66,22 @@ default target:
 ./scripts/bootstrap_and_build.sh
 ```
 
-It checks `CUDACXX`, `CUCPSZ_NVCOMP_ROOT`, and `CUCPSZ_ZSTD_DIR` when the
-corresponding dependency is not available in a default location. For example:
+It checks `CUDACXX`, `CUCPSZ_NVCOMP_ROOT`, `CUCPSZ_ZSTD_ROOT`, and
+`CUCPSZ_ZSTD_DIR` when the corresponding dependency is not available in a
+default location. An active Conda environment is also checked for Zstandard.
+For example:
 
 ```bash
 CUDACXX=/path/to/cuda/bin/nvcc \
 CUCPSZ_NVCOMP_ROOT=/path/to/libnvcomp \
+CUCPSZ_ZSTD_ROOT=/path/to/zstd \
 ./scripts/bootstrap_and_build.sh
 ```
+
+`CUCPSZ_ZSTD_ROOT` should name an installation prefix containing `include/`
+and `lib/` or `lib64/`. If the installation provides `zstdConfig.cmake`, set
+`CUCPSZ_ZSTD_DIR` to its directory instead. CMake also accepts `ZSTD_ROOT` and
+`zstd_DIR` directly.
 
 Configure from the repository root. On systems where `nvcc` is not on `PATH`,
 set it explicitly:

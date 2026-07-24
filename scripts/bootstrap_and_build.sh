@@ -24,6 +24,7 @@ cpSZ-GPU, and builds every default target.
 Optional environment variables:
   CUDACXX                       Path to nvcc
   CUCPSZ_NVCOMP_ROOT           Root of the nvCOMP installation
+  CUCPSZ_ZSTD_ROOT             Root of a zstd installation
   CUCPSZ_ZSTD_DIR              Directory containing zstdConfig.cmake
   CUCPSZ_CUDA_ARCHITECTURES    CUDA architectures (default: 70;75;80;86)
   CUCPSZ_BUILD_DIR             Main build directory (default: ./build)
@@ -102,6 +103,11 @@ if [[ ! -f "${nvcomp_root}/lib64/libnvcomp.so.5" ]] &&
 fi
 
 zstd_dir="${CUCPSZ_ZSTD_DIR:-}"
+zstd_root="${CUCPSZ_ZSTD_ROOT:-${ZSTD_ROOT:-}}"
+if [[ -z "${zstd_dir}" ]] && [[ -n "${CONDA_PREFIX:-}" ]] &&
+   [[ -f "${CONDA_PREFIX}/lib/cmake/zstd/zstdConfig.cmake" ]]; then
+  zstd_dir="${CONDA_PREFIX}/lib/cmake/zstd"
+fi
 if [[ -z "${zstd_dir}" ]] &&
    [[ -f /usr/local/apps/conda/25.3/lib/cmake/zstd/zstdConfig.cmake ]]; then
   zstd_dir="/usr/local/apps/conda/25.3/lib/cmake/zstd"
@@ -130,6 +136,9 @@ cmake_args=(
 
 if [[ -n "${zstd_dir}" ]]; then
   cmake_args+=("-Dzstd_DIR=${zstd_dir}")
+fi
+if [[ -n "${zstd_root}" ]]; then
+  cmake_args+=("-DCUCPSZ_ZSTD_ROOT=${zstd_root}")
 fi
 
 echo "Configuring cpSZ-GPU..."
