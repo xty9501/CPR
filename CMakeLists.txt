@@ -35,7 +35,7 @@ list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
 find_package(FTK REQUIRED)
 
 if(CUCPSZ_BUILD_CPU_LIBRARY)
-  find_package(zstd CONFIG REQUIRED)
+  find_package(zstd REQUIRED)
 
   if(TARGET zstd::libzstd_shared)
     set(CUCPSZ_ZSTD_TARGET zstd::libzstd_shared)
