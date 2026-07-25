@@ -30,8 +30,9 @@ target_include_directories(
 
 target_link_libraries(
   cpsz
-  PRIVATE
+  PUBLIC
     ${CUCPSZ_ZSTD_TARGET}
+  PRIVATE
     FTK::libftk
 )
 

@@ -104,14 +104,24 @@ fi
 
 zstd_dir="${CUCPSZ_ZSTD_DIR:-}"
 zstd_root="${CUCPSZ_ZSTD_ROOT:-${ZSTD_ROOT:-}}"
-if [[ -z "${zstd_dir}" ]] && [[ -n "${CONDA_PREFIX:-}" ]] &&
-   [[ -f "${CONDA_PREFIX}/lib/cmake/zstd/zstdConfig.cmake" ]]; then
-  zstd_dir="${CONDA_PREFIX}/lib/cmake/zstd"
+conda_base=""
+if command -v conda >/dev/null 2>&1; then
+  conda_base="$(conda info --base 2>/dev/null || true)"
 fi
-if [[ -z "${zstd_dir}" ]] &&
-   [[ -f /usr/local/apps/conda/25.3/lib/cmake/zstd/zstdConfig.cmake ]]; then
-  zstd_dir="/usr/local/apps/conda/25.3/lib/cmake/zstd"
-fi
+for zstd_prefix in \
+  "${CONDA_PREFIX:-}" \
+  "${conda_base}" \
+  "${HOME:-}/miniforge3" \
+  "${HOME:-}/mambaforge" \
+  "${HOME:-}/anaconda3" \
+  "${HOME:-}/miniconda3" \
+  /usr/local/apps/conda/25.3
+do
+  if [[ -z "${zstd_dir}" ]] && [[ -n "${zstd_prefix}" ]] &&
+     [[ -f "${zstd_prefix}/lib/cmake/zstd/zstdConfig.cmake" ]]; then
+    zstd_dir="${zstd_prefix}/lib/cmake/zstd"
+  fi
+done
 
 echo "Building and installing FTK..."
 "${script_dir}/build_ftk.sh"

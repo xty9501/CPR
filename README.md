@@ -69,7 +69,8 @@ default target:
 It checks `CUDACXX`, `CUCPSZ_NVCOMP_ROOT`, `CUCPSZ_ZSTD_ROOT`, and
 `CUCPSZ_ZSTD_DIR` when the corresponding dependency is not available in a
 default location. An active Conda environment is also checked for Zstandard.
-For example:
+The bootstrap script also checks the base installation reported by `conda info
+--base` and common user-level Conda locations. For example:
 
 ```bash
 CUDACXX=/path/to/cuda/bin/nvcc \

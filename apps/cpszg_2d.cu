@@ -2,7 +2,6 @@
 #include "sz_def.hpp"
 #include "sz_compression_utils.hpp"
 #include "sz3_utils.hpp"
-#include "sz_lossless.hpp"
 #include "utils.hpp"
 #include <chrono>
 #include <limits>
