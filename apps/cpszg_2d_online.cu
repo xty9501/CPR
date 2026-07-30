@@ -7,12 +7,14 @@
 #include <cuda_runtime.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -81,8 +83,13 @@ struct OnlineCompressionWorkspace {
     GpuHuffmanU2Workspace* hf_u2 = nullptr;
     GpuHuffmanU1Workspace* hf_u1 = nullptr;
 
+    // Distinct pairs per pre-codec stage so both can be recorded back-to-back
+    // without an intermediate cudaEventSynchronize; elapsed times are read
+    // once, after the codec stage has already forced the stream to drain.
     cudaEvent_t stage_start = nullptr;
     cudaEvent_t stage_stop = nullptr;
+    cudaEvent_t stage2_start = nullptr;
+    cudaEvent_t stage2_stop = nullptr;
     cudaEvent_t e2e_start = nullptr;
     cudaEvent_t e2e_stop = nullptr;
 
@@ -126,6 +133,8 @@ struct OnlineCompressionWorkspace {
                        "allocate online CUB scan workspace");
             check_cuda(cudaEventCreate(&stage_start), "create online stage start event");
             check_cuda(cudaEventCreate(&stage_stop), "create online stage stop event");
+            check_cuda(cudaEventCreate(&stage2_start), "create online stage2 start event");
+            check_cuda(cudaEventCreate(&stage2_stop), "create online stage2 stop event");
             check_cuda(cudaEventCreate(&e2e_start), "create online E2E start event");
             check_cuda(cudaEventCreate(&e2e_stop), "create online E2E stop event");
             if (codec == CucpszCodec::Ans) {
@@ -156,9 +165,12 @@ struct OnlineCompressionWorkspace {
         ans_u1 = nullptr; ans_u2 = nullptr; hf_u1 = nullptr; hf_u2 = nullptr;
         if (stage_start) cudaEventDestroy(stage_start);
         if (stage_stop) cudaEventDestroy(stage_stop);
+        if (stage2_start) cudaEventDestroy(stage2_start);
+        if (stage2_stop) cudaEventDestroy(stage2_stop);
         if (e2e_start) cudaEventDestroy(e2e_start);
         if (e2e_stop) cudaEventDestroy(e2e_stop);
         stage_start = stage_stop = e2e_start = e2e_stop = nullptr;
+        stage2_start = stage2_stop = nullptr;
         if (d_scan_temp) cudaFree(d_scan_temp);
         if (d_raw_v) cudaFree(d_raw_v);
         if (d_raw_u) cudaFree(d_raw_u);
@@ -262,16 +274,11 @@ void compress_online_gpu(
     }
     check_cuda(cudaEventRecord(workspace.stage_stop, workspace.stream),
                "record online levels stop");
-    check_cuda(cudaEventSynchronize(workspace.stage_stop),
-               "finish online levels");
-    check_cuda(cudaEventElapsedTime(
-                   &online_levels_ms, workspace.stage_start, workspace.stage_stop),
-               "measure online levels");
 
-    check_cuda(cudaEventRecord(workspace.stage_start, workspace.stream),
+    check_cuda(cudaEventRecord(workspace.stage2_start, workspace.stream),
                "record online special pack start");
     online_cp::build_raw_mask_and_counts<<<
-        launch_blocks(workspace.word_count, block_size), block_size, 0, workspace.stream>>>(
+        launch_blocks(workspace.n, block_size), block_size, 0, workspace.stream>>>(
         workspace.d_eb_u, workspace.d_eb_v,
         workspace.d_raw_mask, workspace.d_word_offsets,
         workspace.n, workspace.word_count);
@@ -281,22 +288,19 @@ void compress_online_gpu(
                    workspace.d_word_offsets, workspace.d_word_offsets,
                    static_cast<int>(workspace.word_count), workspace.stream),
                "scan online raw-mask words");
-    online_cp::finalize_raw_count<<<1, 1, 0, workspace.stream>>>(
-        workspace.d_raw_mask, workspace.d_word_offsets,
-        workspace.d_raw_count, workspace.word_count);
     online_cp::pack_raw_values<<<
         launch_blocks(workspace.n, block_size), block_size, 0, workspace.stream>>>(
         workspace.d_u, workspace.d_v,
         workspace.d_raw_mask, workspace.d_word_offsets,
-        workspace.d_raw_u, workspace.d_raw_v, workspace.n);
+        workspace.d_raw_u, workspace.d_raw_v, workspace.n,
+        workspace.d_raw_count, workspace.word_count);
     check_cuda(cudaGetLastError(), "launch online raw-value pack");
-    check_cuda(cudaEventRecord(workspace.stage_stop, workspace.stream),
+    check_cuda(cudaEventRecord(workspace.stage2_stop, workspace.stream),
                "record online special pack stop");
-    check_cuda(cudaEventSynchronize(workspace.stage_stop),
-               "finish online special pack");
-    check_cuda(cudaEventElapsedTime(
-                   &special_pack_ms, workspace.stage_start, workspace.stage_stop),
-               "measure online special pack");
+    // online_levels/special_pack elapsed times are read after the codec
+    // stage below, which already forces the stream to drain (Huffman's
+    // encode_timed and ANS's compress() both block internally) — so no
+    // extra cudaEventSynchronize is needed here just for timing.
 
     const auto codec_start = std::chrono::steady_clock::now();
     if (workspace.codec == CucpszCodec::Ans) {
@@ -331,6 +335,16 @@ void compress_online_gpu(
     codec_wall_ms = std::chrono::duration<float, std::milli>(
         std::chrono::steady_clock::now() - codec_start).count();
     result.max_pwr_eb = max_pwr_eb;
+
+    // The codec call above blocks internally (ANS's compress() and Huffman's
+    // encode_timed both self-sync), so the whole stream — including the two
+    // pre-codec stages recorded earlier — is guaranteed complete here.
+    check_cuda(cudaEventElapsedTime(
+                   &online_levels_ms, workspace.stage_start, workspace.stage_stop),
+               "measure online levels");
+    check_cuda(cudaEventElapsedTime(
+                   &special_pack_ms, workspace.stage2_start, workspace.stage2_stop),
+               "measure online special pack");
 
     const float kernel_total = online_levels_ms + special_pack_ms + codec_kernel_ms;
     const double input_gib = workspace.n * 2.0 * sizeof(float) /
@@ -445,6 +459,42 @@ WriteTimes download_and_write(
     return times;
 }
 
+// Runs one full untimed compression on a tiny synthetic field before the
+// real, timed compression. This absorbs CUDA context init, kernel/module
+// JIT, and GPU clock ramp-up so GPU_RESIDENT_E2E reflects steady-state
+// throughput instead of first-launch cold start.
+double warmup_online_compress(CucpszCodec codec)
+{
+    using WarmClock = std::chrono::steady_clock;
+    const auto warm_start = WarmClock::now();
+    constexpr size_t warm_r1 = 256, warm_r2 = 256;
+    constexpr size_t warm_n = warm_r1 * warm_r2;
+    constexpr uint32_t warm_anchor_stride = 16;
+    std::vector<float> h_u(warm_n), h_v(warm_n);
+    for (size_t i = 0; i < warm_n; ++i) {
+        h_u[i] = 1.0f + 0.5f * sinf(static_cast<float>(i) * 0.037f);
+        h_v[i] = 1.0f + 0.5f * cosf(static_cast<float>(i) * 0.053f);
+    }
+    {
+        OnlineCompressionWorkspace workspace(warm_r1, warm_r2, codec, warm_anchor_stride);
+        check_cuda(cudaMemcpyAsync(
+                       workspace.d_u, h_u.data(), warm_n * sizeof(float),
+                       cudaMemcpyHostToDevice, workspace.stream),
+                   "warmup upload online U");
+        check_cuda(cudaMemcpyAsync(
+                       workspace.d_v, h_v.data(), warm_n * sizeof(float),
+                       cudaMemcpyHostToDevice, workspace.stream),
+                   "warmup upload online V");
+        check_cuda(cudaStreamSynchronize(workspace.stream),
+                   "warmup finish online input preparation");
+        OnlineCompressedResult result;
+        compress_online_gpu(workspace, result, 0.1f);
+        check_cuda(cudaStreamSynchronize(workspace.stream),
+                   "warmup finish online compression");
+    }
+    return std::chrono::duration<double>(WarmClock::now() - warm_start).count();
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -476,6 +526,10 @@ int main(int argc, char** argv)
     float* host_u = nullptr;
     float* host_v = nullptr;
     try {
+        printf("=== GPU warmup (untimed, synthetic 256x256 field) ===\n");
+        const double warmup_seconds = warmup_online_compress(codec);
+        printf("=== warmup done: %.6f s ===\n\n", warmup_seconds);
+
         const auto read_start = Clock::now();
         host_u = read_binary<float>(argv[1], n);
         host_v = read_binary<float>(argv[2], n);
@@ -518,7 +572,7 @@ int main(int argc, char** argv)
                 resident_stop - resident_start).count();
         const double input_gib = n * 2.0 * sizeof(float) /
                                  (1024.0 * 1024.0 * 1024.0);
-        printf("GPU_RESIDENT_E2E (no warmup)\n");
+        printf("GPU_RESIDENT_E2E (warmed up with RANDOM dataset)\n");
         printf("  boundary   : mutable device U/V ready -> codec blobs and raw pairs ready on GPU\n");
         printf("  wall       : %8.3f ms  (%.2f GiB/s)\n",
                resident_wall_ms, input_gib / (resident_wall_ms / 1000.0));

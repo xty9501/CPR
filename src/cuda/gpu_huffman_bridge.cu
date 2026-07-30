@@ -427,16 +427,23 @@ void run_gpu_huffman_u2_arrays_device(
 
     U2DeviceResult result_U, result_V;
     float encode_kernel_U_ms = 0.0f, encode_kernel_V_ms = 0.0f;
-    phf::high_level<uint16_t>::encode_timed(
-        &workspace->hf_buf_U, eq_U, n,
-        &result_U.encoded, &result_U.encoded_len,
-        result_U.header, stream_U, &encode_kernel_U_ms);
-    cudaStreamSynchronize(stream_U);
-    phf::high_level<uint16_t>::encode_timed(
-        &workspace->hf_buf_V, eq_V, n,
-        &result_V.encoded, &result_V.encoded_len,
-        result_V.header, stream_V, &encode_kernel_V_ms);
-    cudaStreamSynchronize(stream_V);
+    // encode_timed() blocks internally on its own stream (it reads back
+    // per-partition bit counts to build the header), so U and V only
+    // overlap on the GPU if issued from two host threads.
+    std::thread encode_U([&] {
+        phf::high_level<uint16_t>::encode_timed(
+            &workspace->hf_buf_U, eq_U, n,
+            &result_U.encoded, &result_U.encoded_len,
+            result_U.header, stream_U, &encode_kernel_U_ms);
+    });
+    std::thread encode_V([&] {
+        phf::high_level<uint16_t>::encode_timed(
+            &workspace->hf_buf_V, eq_V, n,
+            &result_V.encoded, &result_V.encoded_len,
+            result_V.header, stream_V, &encode_kernel_V_ms);
+    });
+    encode_U.join();
+    encode_V.join();
     auto wall_end = std::chrono::high_resolution_clock::now();
 
     out_lens[0] = result_U.encoded_len;
@@ -587,16 +594,23 @@ void run_gpu_huffman_u1_arrays_device(
 
     U2DeviceResult result_U, result_V;
     float encode_U_ms = 0.0f, encode_V_ms = 0.0f;
-    phf::high_level<uint8_t>::encode_timed(
-        &workspace->hf_buf_U, eq_U, n,
-        &result_U.encoded, &result_U.encoded_len,
-        result_U.header, stream_U, &encode_U_ms);
-    cudaStreamSynchronize(stream_U);
-    phf::high_level<uint8_t>::encode_timed(
-        &workspace->hf_buf_V, eq_V, n,
-        &result_V.encoded, &result_V.encoded_len,
-        result_V.header, stream_V, &encode_V_ms);
-    cudaStreamSynchronize(stream_V);
+    // encode_timed() blocks internally on its own stream (it reads back
+    // per-partition bit counts to build the header), so U and V only
+    // overlap on the GPU if issued from two host threads.
+    std::thread encode_U([&] {
+        phf::high_level<uint8_t>::encode_timed(
+            &workspace->hf_buf_U, eq_U, n,
+            &result_U.encoded, &result_U.encoded_len,
+            result_U.header, stream_U, &encode_U_ms);
+    });
+    std::thread encode_V([&] {
+        phf::high_level<uint8_t>::encode_timed(
+            &workspace->hf_buf_V, eq_V, n,
+            &result_V.encoded, &result_V.encoded_len,
+            result_V.header, stream_V, &encode_V_ms);
+    });
+    encode_U.join();
+    encode_V.join();
 
     out_lens[0] = result_U.encoded_len;
     out_lens[1] = result_V.encoded_len;

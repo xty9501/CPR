@@ -72,6 +72,14 @@ target_link_libraries(phf_cu
     ${PHF_PORTABLE_TARGET}
 )
 
+# CMake 3.22's CUDA::cudart usage requirements aren't reliably applied to the
+# CXX sources of a mixed CXX/CUDA target, so add the toolkit include dir
+# explicitly for files like hf_buf.cc / libphf.cc that include cuda.h/cuda_runtime.h.
+target_include_directories(phf_cu
+  SYSTEM PUBLIC
+    ${CUDAToolkit_INCLUDE_DIRS}
+)
+
 set_target_properties(phf_cu
   PROPERTIES
     LINKER_LANGUAGE CXX

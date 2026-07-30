@@ -321,8 +321,18 @@ __host__ __device__ __forceinline__ int triangle_cp_signature(
     return 6;                             // center
 }
 
+// NOTE: an earlier version of this file cached the 6 neighbor (u,v) pairs
+// once before compress_point's retry loop instead of re-reading them from
+// global memory each iteration. That reduced memory traffic but raised
+// compress_phase's register usage from ~70 to 172-173/thread (measured via
+// --ptxas-options=-v), capping occupancy at 1 block/SM on an A100 and making
+// the divergent, variable-iteration retry loop ~2x SLOWER end-to-end at
+// scale (measured on the 10000x10000 dataset) since there were far fewer
+// resident warps to hide per-thread stalls. Re-reading from global memory
+// (which mostly hits L1/L2 anyway, since neighbor cells are reused across
+// threads in the same tile) and keeping registers low is the actual win.
 __host__ __device__ __forceinline__ uint32_t capture_incident_cp_signatures(
-    const float* u, const float* v,
+    const float* __restrict__ u, const float* __restrict__ v,
     size_t row, size_t col, size_t r1, size_t r2)
 {
     constexpr int dx0[6] = {0, -1, -1, 0, 1, 1};
@@ -358,7 +368,7 @@ __host__ __device__ __forceinline__ uint32_t capture_incident_cp_signatures(
 }
 
 __host__ __device__ __forceinline__ bool preserves_incident_cp_signatures(
-    const float* u, const float* v,
+    const float* __restrict__ u, const float* __restrict__ v,
     size_t row, size_t col, size_t r2,
     float candidate_u, float candidate_v,
     uint32_t packed_signatures)
@@ -397,9 +407,9 @@ __host__ __device__ __forceinline__ void mark_exact_or_raw(
 }
 
 __host__ __device__ __forceinline__ void compress_point(
-    float* u, float* v,
-    uint16_t* q_u, uint16_t* q_v,
-    uint8_t* eb_u, uint8_t* eb_v,
+    float* __restrict__ u, float* __restrict__ v,
+    uint16_t* __restrict__ q_u, uint16_t* __restrict__ q_v,
+    uint8_t* __restrict__ eb_u, uint8_t* __restrict__ eb_v,
     size_t row, size_t col, size_t r1, size_t r2,
     float predictor_u, float predictor_v, double max_pwr_eb)
 {
@@ -450,9 +460,9 @@ __host__ __device__ __forceinline__ void compress_point(
 }
 
 __global__ void mark_anchor_points(
-    const float* u, const float* v,
-    uint16_t* q_u, uint16_t* q_v,
-    uint8_t* eb_u, uint8_t* eb_v,
+    const float* __restrict__ u, const float* __restrict__ v,
+    uint16_t* __restrict__ q_u, uint16_t* __restrict__ q_v,
+    uint8_t* __restrict__ eb_u, uint8_t* __restrict__ eb_v,
     size_t r1, size_t r2, uint32_t anchor_stride)
 {
     const size_t anchor_rows = (r1 + anchor_stride - 1) / anchor_stride;
@@ -481,9 +491,9 @@ __host__ __device__ inline size_t phase_cols(size_t r2, uint32_t step, Phase pha
 
 template <Phase phase>
 __global__ void compress_phase(
-    float* u, float* v,
-    uint16_t* q_u, uint16_t* q_v,
-    uint8_t* eb_u, uint8_t* eb_v,
+    float* __restrict__ u, float* __restrict__ v,
+    uint16_t* __restrict__ q_u, uint16_t* __restrict__ q_v,
+    uint8_t* __restrict__ eb_u, uint8_t* __restrict__ eb_v,
     size_t r1, size_t r2, uint32_t step, double max_pwr_eb)
 {
     const size_t rows = phase_rows(r1, step, phase);
@@ -535,42 +545,46 @@ __global__ void compress_phase(
         row, col, r1, r2, predictor_u, predictor_v, max_pwr_eb);
 }
 
+// One thread per element (instead of one thread serially scanning 32 lanes):
+// each warp of 32 consecutive threads covers exactly one 32-bit mask word,
+// so the mask is built with a single __ballot_sync per word.
 __global__ void build_raw_mask_and_counts(
-    const uint8_t* eb_u, const uint8_t* eb_v,
-    uint32_t* raw_mask, uint32_t* word_offsets,
+    const uint8_t* __restrict__ eb_u, const uint8_t* __restrict__ eb_v,
+    uint32_t* __restrict__ raw_mask, uint32_t* __restrict__ word_offsets,
     size_t n, size_t word_count)
 {
-    const size_t word = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (word >= word_count) return;
-    uint32_t mask = 0;
-    const size_t begin = word * 32;
-    for (unsigned lane = 0; lane < 32; ++lane) {
-        const size_t index = begin + lane;
-        if (index < n && eb_u[index] == 0 && eb_v[index] == 0) {
-            mask |= 1u << lane;
+    const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const bool is_raw = index < n && eb_u[index] == 0 && eb_v[index] == 0;
+    const uint32_t mask = __ballot_sync(0xFFFFFFFFu, is_raw);
+    if ((threadIdx.x & 31u) == 0) {
+        const size_t word = index >> 5;
+        if (word < word_count) {
+            raw_mask[word] = mask;
+            word_offsets[word] = __popc(mask);
         }
     }
-    raw_mask[word] = mask;
-    word_offsets[word] = __popc(mask);
 }
 
-__global__ void finalize_raw_count(
-    const uint32_t* raw_mask, const uint32_t* word_offsets,
-    uint64_t* raw_count, size_t word_count)
+__device__ __forceinline__ uint64_t total_raw_count(
+    const uint32_t* raw_mask, const uint32_t* word_offsets, size_t word_count)
 {
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        *raw_count = word_count == 0 ? 0 :
-            static_cast<uint64_t>(word_offsets[word_count - 1]) +
-            __popc(raw_mask[word_count - 1]);
-    }
+    return word_count == 0 ? 0 :
+        static_cast<uint64_t>(word_offsets[word_count - 1]) +
+        __popc(raw_mask[word_count - 1]);
 }
 
+// Also finalizes raw_count (previously a separate <<<1,1>>> kernel run after
+// the CUB scan) on thread 0, folding away that extra launch.
 __global__ void pack_raw_values(
-    const float* u, const float* v,
-    const uint32_t* raw_mask, const uint32_t* word_offsets,
-    float* raw_u, float* raw_v, size_t n)
+    const float* __restrict__ u, const float* __restrict__ v,
+    const uint32_t* __restrict__ raw_mask, const uint32_t* __restrict__ word_offsets,
+    float* __restrict__ raw_u, float* __restrict__ raw_v, size_t n,
+    uint64_t* __restrict__ raw_count, size_t word_count)
 {
     const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index == 0 && raw_count) {
+        *raw_count = total_raw_count(raw_mask, word_offsets, word_count);
+    }
     if (index >= n) return;
     const size_t word = index >> 5;
     const unsigned lane = static_cast<unsigned>(index & 31u);
@@ -587,13 +601,19 @@ __host__ __device__ __forceinline__ double eb_from_id(uint8_t id)
     return ldexp(DBL_EPSILON, 2 * static_cast<int>(id));
 }
 
+// Also finalizes raw_count (previously a separate <<<1,1>>> kernel run after
+// the CUB scan) on thread 0, folding away that extra launch.
 __global__ void scatter_raw_and_land(
-    const uint8_t* eb_u, const uint8_t* eb_v,
-    const uint32_t* raw_mask, const uint32_t* word_offsets,
-    const float* raw_u, const float* raw_v, size_t raw_capacity,
-    float* u, float* v, size_t n)
+    const uint8_t* __restrict__ eb_u, const uint8_t* __restrict__ eb_v,
+    const uint32_t* __restrict__ raw_mask, const uint32_t* __restrict__ word_offsets,
+    const float* __restrict__ raw_u, const float* __restrict__ raw_v, size_t raw_capacity,
+    float* __restrict__ u, float* __restrict__ v, size_t n,
+    uint64_t* __restrict__ raw_count, size_t word_count)
 {
     const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index == 0 && raw_count) {
+        *raw_count = total_raw_count(raw_mask, word_offsets, word_count);
+    }
     if (index >= n || eb_u[index] != 0) return;
     if (eb_v[index] == kOnlineLandSentinel) {
         u[index] = 0.0f;
@@ -612,9 +632,9 @@ __global__ void scatter_raw_and_land(
 
 template <Phase phase>
 __global__ void decompress_phase(
-    float* u, float* v,
-    const uint16_t* q_u, const uint16_t* q_v,
-    const uint8_t* eb_u, const uint8_t* eb_v,
+    float* __restrict__ u, float* __restrict__ v,
+    const uint16_t* __restrict__ q_u, const uint16_t* __restrict__ q_v,
+    const uint8_t* __restrict__ eb_u, const uint8_t* __restrict__ eb_v,
     size_t r1, size_t r2, uint32_t step)
 {
     const size_t rows = phase_rows(r1, step, phase);

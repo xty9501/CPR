@@ -4,8 +4,10 @@
 #include "sz3_utils.hpp"
 #include "utils.hpp"
 #include <chrono>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 #include <cub/device/device_scan.cuh>
 #include <thrust/execution_policy.h>
 #include <thrust/copy.h>
@@ -1490,8 +1492,18 @@ struct CpCompressionWorkspace2D {
     void* scan_temp = nullptr;
     size_t scan_temp_bytes = 0;
 
+    // Distinct pairs per pre-codec stage (rather than one pair reused four
+    // times) so all four can be recorded back-to-back without an
+    // intermediate cudaEventSynchronize; their elapsed times are only read
+    // once, after the codec stage has already forced the stream to drain.
     cudaEvent_t stage_start = nullptr;
     cudaEvent_t stage_stop = nullptr;
+    cudaEvent_t stage2_start = nullptr;
+    cudaEvent_t stage2_stop = nullptr;
+    cudaEvent_t stage3_start = nullptr;
+    cudaEvent_t stage3_stop = nullptr;
+    cudaEvent_t stage4_start = nullptr;
+    cudaEvent_t stage4_stop = nullptr;
     cudaEvent_t e2e_start = nullptr;
     cudaEvent_t e2e_stop = nullptr;
     GpuHuffmanU2Workspace* huffman = nullptr;
@@ -1551,6 +1563,12 @@ struct CpCompressionWorkspace2D {
             cp_cuda_check(cudaMalloc(&scan_temp, scan_temp_bytes), "allocate CUB scan workspace");
             cp_cuda_check(cudaEventCreate(&stage_start), "create stage start event");
             cp_cuda_check(cudaEventCreate(&stage_stop), "create stage stop event");
+            cp_cuda_check(cudaEventCreate(&stage2_start), "create stage2 start event");
+            cp_cuda_check(cudaEventCreate(&stage2_stop), "create stage2 stop event");
+            cp_cuda_check(cudaEventCreate(&stage3_start), "create stage3 start event");
+            cp_cuda_check(cudaEventCreate(&stage3_stop), "create stage3 stop event");
+            cp_cuda_check(cudaEventCreate(&stage4_start), "create stage4 start event");
+            cp_cuda_check(cudaEventCreate(&stage4_stop), "create stage4 stop event");
             cp_cuda_check(cudaEventCreate(&e2e_start), "create E2E start event");
             cp_cuda_check(cudaEventCreate(&e2e_stop), "create E2E stop event");
             if (codec == CucpszCodec::Huffman) {
@@ -1582,7 +1600,15 @@ private:
         if (e2e_stop) cudaEventDestroy(e2e_stop);
         if (stage_start) cudaEventDestroy(stage_start);
         if (stage_stop) cudaEventDestroy(stage_stop);
+        if (stage2_start) cudaEventDestroy(stage2_start);
+        if (stage2_stop) cudaEventDestroy(stage2_stop);
+        if (stage3_start) cudaEventDestroy(stage3_start);
+        if (stage3_stop) cudaEventDestroy(stage3_stop);
+        if (stage4_start) cudaEventDestroy(stage4_start);
+        if (stage4_stop) cudaEventDestroy(stage4_stop);
         e2e_start = e2e_stop = stage_start = stage_stop = nullptr;
+        stage2_start = stage2_stop = stage3_start = stage3_stop = nullptr;
+        stage4_start = stage4_stop = nullptr;
         if (scan_temp) cudaFree(scan_temp);
         if (land_count) cudaFree(land_count);
         if (zeroeb_count_V) cudaFree(zeroeb_count_V);
@@ -1690,8 +1716,6 @@ static void sz_compress_cp_preserve_2d_offline_gpu(
     derive_eb_offline_v2<<<derive_grid, derive_block>>>(
         dU, dV, eq_dEb_U, workspace.eq_dEb_V, r1, r2, max_pwr_eb);
     cudaEventRecord(workspace.stage_stop);
-    cudaEventSynchronize(workspace.stage_stop);
-    cudaEventElapsedTime(&ms_derive_eb, workspace.stage_start, workspace.stage_stop);
 
     printf("FUSED_LAND_EBZERO_TILE (tile=%dx%d)\n",
            LORENZO_TILE_DIM, LORENZO_TILE_DIM);
@@ -1707,7 +1731,7 @@ static void sz_compress_cp_preserve_2d_offline_gpu(
     dim3 special_grid(
         static_cast<unsigned int>(tile_cols),
         static_cast<unsigned int>(tile_rows), 1);
-    cudaEventRecord(workspace.stage_start);
+    cudaEventRecord(workspace.stage2_start);
     kernel_classify_specials_and_tile_eb<float, uint8_t>
         <<<special_grid, special_block>>>(
             dU, dV, eq_dEb_U, workspace.eq_dEb_V,
@@ -1718,15 +1742,12 @@ static void sz_compress_cp_preserve_2d_offline_gpu(
             workspace.mask_word_count,
             debug_options.deal_with_land_data,
             debug_options.deal_with_ebzero);
-    cudaEventRecord(workspace.stage_stop);
-    cudaEventSynchronize(workspace.stage_stop);
-    cudaEventElapsedTime(
-        &ms_special_classify, workspace.stage_start, workspace.stage_stop);
+    cudaEventRecord(workspace.stage2_stop);
 
     constexpr int word_block = 256;
     const int word_grid = static_cast<int>(
         (workspace.mask_word_count + word_block - 1) / word_block);
-    cudaEventRecord(workspace.stage_start);
+    cudaEventRecord(workspace.stage3_start);
     kernel_mask_word_counts_pair_and_land<<<word_grid, word_block>>>(
         workspace.zeroeb_mask_U, workspace.zeroeb_mask_V,
         workspace.land_mask,
@@ -1749,15 +1770,13 @@ static void sz_compress_cp_preserve_2d_offline_gpu(
         workspace.zeroeb_U_word_offsets, workspace.zeroeb_V_word_offsets,
         workspace.zeroeb_count_U, workspace.zeroeb_count_V,
         workspace.mask_word_count);
-    cudaEventRecord(workspace.stage_stop);
-    cudaEventSynchronize(workspace.stage_stop);
-    cudaEventElapsedTime(&ms_word_scan, workspace.stage_start, workspace.stage_stop);
+    cudaEventRecord(workspace.stage3_stop);
 
     constexpr int compact_block = 256;
     constexpr int compact_warps = compact_block / 32;
     const int compact_grid = static_cast<int>(
         (workspace.mask_word_count + compact_warps - 1) / compact_warps);
-    cudaEventRecord(workspace.stage_start);
+    cudaEventRecord(workspace.stage4_start);
     kernel_compact_zeroeb_values_pair_by_word<float>
         <<<compact_grid, compact_block>>>(
             dU, dV,
@@ -1765,9 +1784,11 @@ static void sz_compress_cp_preserve_2d_offline_gpu(
             workspace.zeroeb_U_word_offsets, workspace.zeroeb_V_word_offsets,
             workspace.zeroeb_val_U, workspace.zeroeb_val_V,
             n, workspace.mask_word_count);
-    cudaEventRecord(workspace.stage_stop);
-    cudaEventSynchronize(workspace.stage_stop);
-    cudaEventElapsedTime(&ms_zero_compact, workspace.stage_start, workspace.stage_stop);
+    cudaEventRecord(workspace.stage4_stop);
+    // Elapsed times for all four stages above are read after the Lorenzo and
+    // codec stages below, which already force the stream to drain (Huffman's
+    // encode_timed and ANS's compress() both block internally) — so no extra
+    // cudaEventSynchronize is needed here to get accurate stage timings.
 
     printf("RUN_QUANTIZATION_LORENZO\n");
     cudaMemset(ot_num_U, 0, sizeof(uint32_t));
@@ -1801,6 +1822,15 @@ static void sz_compress_cp_preserve_2d_offline_gpu(
         ans_device_ms = std::chrono::duration<float, std::milli>(
             std::chrono::steady_clock::now() - ans_start).count();
     }
+
+    // Lorenzo and the codec call above both block internally, so the whole
+    // stream — including the four pre-codec stages recorded earlier — is
+    // guaranteed complete here; read all four stage timings in one place.
+    cudaEventElapsedTime(&ms_derive_eb, workspace.stage_start, workspace.stage_stop);
+    cudaEventElapsedTime(
+        &ms_special_classify, workspace.stage2_start, workspace.stage2_stop);
+    cudaEventElapsedTime(&ms_word_scan, workspace.stage3_start, workspace.stage3_stop);
+    cudaEventElapsedTime(&ms_zero_compact, workspace.stage4_start, workspace.stage4_stop);
 
     result.codec = codec;
     result.r1 = r1;
@@ -1986,6 +2016,53 @@ static double download_and_write_cucpsz(
 }
 
 
+// Runs one full untimed compression on a tiny synthetic field before the
+// real, timed compression. This absorbs CUDA context init, kernel/module
+// JIT, and GPU clock ramp-up so GPU_RESIDENT_E2E reflects steady-state
+// throughput instead of first-launch cold start.
+static double warmup_offline_compress(CucpszCodec codec)
+{
+    using WarmClock = std::chrono::steady_clock;
+    const auto warm_start = WarmClock::now();
+    constexpr size_t warm_r1 = 64, warm_r2 = 64;
+    constexpr size_t warm_n = warm_r1 * warm_r2;
+    std::vector<float> h_u(warm_n), h_v(warm_n);
+    for (size_t i = 0; i < warm_n; ++i) {
+        h_u[i] = 1.0f + 0.5f * sinf(static_cast<float>(i) * 0.037f);
+        h_v[i] = 1.0f + 0.5f * cosf(static_cast<float>(i) * 0.053f);
+    }
+
+    OtData ot_U, ot_V;
+    allocOtData(ot_U, warm_n);
+    allocOtData(ot_V, warm_n);
+    uint16_t *eq_U = nullptr, *eq_V = nullptr;
+    uint8_t *eq_dEb = nullptr;
+    cudaMalloc(&eq_U, warm_n * sizeof(uint16_t));
+    cudaMalloc(&eq_V, warm_n * sizeof(uint16_t));
+    cudaMalloc(&eq_dEb, warm_n * sizeof(uint8_t));
+    {
+        CpCompressionWorkspace2D workspace(warm_r1, warm_r2, codec);
+        cudaMemcpy(workspace.dU, h_u.data(), warm_n * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(workspace.dV, h_v.data(), warm_n * sizeof(float), cudaMemcpyHostToDevice);
+        cudaDeviceSynchronize();
+        CpCompressedDeviceResult2D device_result;
+        CpCompressDebugOptions debug_options;
+        sz_compress_cp_preserve_2d_offline_gpu(
+            workspace.dU, workspace.dV,
+            eq_U, eq_V, eq_dEb, warm_r1, warm_r2, 0.1f,
+            ot_U.val, ot_U.idx, ot_U.num,
+            ot_V.val, ot_V.idx, ot_V.num,
+            workspace, device_result, codec, debug_options);
+        cudaDeviceSynchronize();
+    }
+    cudaFree(eq_dEb);
+    cudaFree(eq_V);
+    cudaFree(eq_U);
+    freeOtData(ot_V);
+    freeOtData(ot_U);
+    return std::chrono::duration<double>(WarmClock::now() - warm_start).count();
+}
+
 int main(int argc, char ** argv){
     if (argc != 6 && argc != 7) {
         fprintf(stderr, "Usage: %s U.bin V.bin r1 r2 max_relative_eb [hf|ans]\n", argv[0]);
@@ -1997,6 +2074,10 @@ int main(int argc, char ** argv){
         fprintf(stderr, "Invalid codec '%s'; expected 'hf' or 'ans'\n", argv[6]);
         return 1;
     }
+
+    printf("=== GPU warmup (untimed, synthetic 64x64 field) ===\n");
+    const double warmup_seconds = warmup_offline_compress(codec);
+    printf("=== warmup done: %.6f s ===\n\n", warmup_seconds);
 
     const size_t r1 = strtoull(argv[3], nullptr, 10);
     const size_t r2 = strtoull(argv[4], nullptr, 10);
@@ -2089,7 +2170,7 @@ int main(int argc, char ** argv){
         const double input_gib =
             expected_elements * 2.0 * sizeof(float) /
             (1024.0 * 1024.0 * 1024.0);
-        printf("GPU_RESIDENT_E2E (no warmup)\n");
+        printf("GPU_RESIDENT_E2E (warmed up with RANDOM dataset)\n");
         printf("  boundary   : device inputs/workspace ready -> compressed device segments ready\n");
         printf("  wall       : %8.3f ms  (%.2f GiB/s)\n",
                resident_wall_ms, input_gib / (resident_wall_ms / 1000.0));

@@ -269,7 +269,7 @@ void decompress_online_gpu(OnlineDecompressionWorkspace& workspace)
     check_cuda(cudaEventRecord(workspace.stage_start, workspace.stream),
                "record online special restore start");
     online_cp::build_raw_mask_and_counts<<<
-        launch_blocks(workspace.word_count, block_size), block_size, 0, workspace.stream>>>(
+        launch_blocks(workspace.payload.n, block_size), block_size, 0, workspace.stream>>>(
         workspace.d_eb_u, workspace.d_eb_v,
         workspace.d_raw_mask, workspace.d_word_offsets,
         workspace.payload.n, workspace.word_count);
@@ -278,16 +278,14 @@ void decompress_online_gpu(OnlineDecompressionWorkspace& workspace)
                    workspace.d_word_offsets, workspace.d_word_offsets,
                    static_cast<int>(workspace.word_count), workspace.stream),
                "scan online decoded raw-mask words");
-    online_cp::finalize_raw_count<<<1, 1, 0, workspace.stream>>>(
-        workspace.d_raw_mask, workspace.d_word_offsets,
-        workspace.d_actual_raw_count, workspace.word_count);
     online_cp::scatter_raw_and_land<<<
         launch_blocks(workspace.payload.n, block_size), block_size, 0, workspace.stream>>>(
         workspace.d_eb_u, workspace.d_eb_v,
         workspace.d_raw_mask, workspace.d_word_offsets,
         workspace.d_raw_u, workspace.d_raw_v,
         static_cast<size_t>(workspace.payload.header.raw_special_count),
-        workspace.d_u, workspace.d_v, workspace.payload.n);
+        workspace.d_u, workspace.d_v, workspace.payload.n,
+        workspace.d_actual_raw_count, workspace.word_count);
     check_cuda(cudaGetLastError(), "launch online special restore");
     check_cuda(cudaEventRecord(workspace.stage_stop, workspace.stream),
                "record online special restore stop");
@@ -409,6 +407,123 @@ OutputTimes download_and_write_outputs(
         std::chrono::duration<double>(write_stop - d2h_stop).count()};
 }
 
+// Runs one full untimed decompression on a tiny synthetic payload before the
+// real, timed decompression. This absorbs CUDA context init, kernel/module
+// JIT, and GPU clock ramp-up so GPU_RESIDENT_DECOMPRESSION_E2E reflects
+// steady-state throughput instead of first-launch cold start. The fixture is
+// built in-process (encode tiny quant/eb-code arrays to get valid codec
+// blobs) so no fixture file is needed. Unlike the offline tile-uniform-eb
+// format, every online payload blob is entropy coded (no raw tile bypass),
+// so both the u2 (quant) and u1 (error-bound) codecs are exercised here.
+double warmup_online_decompress(CucpszCodec codec)
+{
+    using WarmClock = std::chrono::steady_clock;
+    const auto warm_start = WarmClock::now();
+
+    constexpr size_t warm_r1 = 256, warm_r2 = 256;
+    constexpr size_t warm_n = warm_r1 * warm_r2;
+    constexpr uint32_t warm_anchor_stride = 16;
+
+    std::vector<uint16_t> h_q(warm_n);
+    std::vector<uint8_t> h_eb_u(warm_n), h_eb_v(warm_n);
+    for (size_t i = 0; i < warm_n; ++i) {
+        h_q[i] = static_cast<uint16_t>(100 + (i * 37 + i / 13) % 7000);
+        h_eb_u[i] = static_cast<uint8_t>(1 + (i % 20));
+        h_eb_v[i] = static_cast<uint8_t>(1 + (i * 3) % 20);
+    }
+    uint16_t *d_q_u = nullptr, *d_q_v = nullptr;
+    uint8_t *d_eb_u = nullptr, *d_eb_v = nullptr;
+    cudaMalloc(&d_q_u, warm_n * sizeof(uint16_t));
+    cudaMalloc(&d_q_v, warm_n * sizeof(uint16_t));
+    cudaMalloc(&d_eb_u, warm_n);
+    cudaMalloc(&d_eb_v, warm_n);
+    cudaMemcpy(d_q_u, h_q.data(), warm_n * sizeof(uint16_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_q_v, h_q.data(), warm_n * sizeof(uint16_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_eb_u, h_eb_u.data(), warm_n, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_eb_v, h_eb_v.data(), warm_n, cudaMemcpyHostToDevice);
+
+    HostOnlinePayload payload;
+    payload.codec = codec;
+    payload.r1 = warm_r1;
+    payload.r2 = warm_r2;
+    payload.n = warm_n;
+    std::memcpy(payload.header.magic, "CUCPONL\0", 8);
+    payload.header.version = kOnlineFormatVersion;
+    payload.header.codec = static_cast<uint32_t>(codec);
+    payload.header.r1 = warm_r1;
+    payload.header.r2 = warm_r2;
+    payload.header.max_pwr_eb = 0.1f;
+    payload.header.anchor_stride = warm_anchor_stride;
+    payload.header.quant_radius = kOnlineQuantRadius;
+    payload.header.raw_special_count = 0;
+
+    if (codec == CucpszCodec::Huffman) {
+        GpuHuffmanU2Workspace* enc_q = create_gpu_huffman_u2_workspace(warm_n);
+        size_t q_lens[2] = {0, 0};
+        uint8_t* q_blobs[2] = {nullptr, nullptr};
+        float q_encode_ms[2] = {0.0f, 0.0f}, q_wall_ms = 0.0f, q_kernel_ms = 0.0f;
+        run_gpu_huffman_u2_arrays_device(
+            enc_q, d_q_u, d_q_v, warm_n, nullptr,
+            q_lens, q_blobs, q_encode_ms, &q_wall_ms, &q_kernel_ms);
+        for (int i = 0; i < 2; ++i) {
+            payload.blobs[i].resize(q_lens[i]);
+            cudaMemcpy(payload.blobs[i].data(), q_blobs[i], q_lens[i], cudaMemcpyDeviceToHost);
+        }
+        destroy_gpu_huffman_u2_workspace(enc_q);
+
+        GpuHuffmanU1Workspace* enc_eb = create_gpu_huffman_u1_workspace(warm_n);
+        size_t eb_lens[2] = {0, 0};
+        uint8_t* eb_blobs[2] = {nullptr, nullptr};
+        float eb_encode_ms[2] = {0.0f, 0.0f}, eb_wall_ms = 0.0f, eb_kernel_ms = 0.0f;
+        run_gpu_huffman_u1_arrays_device(
+            enc_eb, d_eb_u, d_eb_v, warm_n, nullptr,
+            eb_lens, eb_blobs, eb_encode_ms, &eb_wall_ms, &eb_kernel_ms);
+        for (int i = 0; i < 2; ++i) {
+            payload.blobs[2 + i].resize(eb_lens[i]);
+            cudaMemcpy(payload.blobs[2 + i].data(), eb_blobs[i], eb_lens[i],
+                       cudaMemcpyDeviceToHost);
+        }
+        destroy_gpu_huffman_u1_workspace(enc_eb);
+    }
+    else {
+        GpuAnsU2Workspace* enc_q = create_gpu_ans_u2_workspace(warm_n, nullptr);
+        float q_kernel_ms = 0.0f;
+        run_gpu_ans_u2_arrays_device(enc_q, d_q_u, d_q_v, warm_n, &q_kernel_ms);
+        uint8_t* q_blobs[2] = {nullptr, nullptr};
+        size_t q_lens[2] = {0, 0};
+        download_gpu_ans_u2_arrays(enc_q, q_blobs, q_lens);
+        for (int i = 0; i < 2; ++i) {
+            payload.blobs[i].assign(q_blobs[i], q_blobs[i] + q_lens[i]);
+            delete[] q_blobs[i];
+        }
+        destroy_gpu_ans_u2_workspace(enc_q);
+
+        GpuAnsU1Workspace* enc_eb = create_gpu_ans_u1_workspace(warm_n, nullptr);
+        float eb_kernel_ms = 0.0f;
+        run_gpu_ans_u1_arrays_device(enc_eb, d_eb_u, d_eb_v, warm_n, &eb_kernel_ms);
+        uint8_t* eb_blobs[2] = {nullptr, nullptr};
+        size_t eb_lens[2] = {0, 0};
+        download_gpu_ans_u1_arrays(enc_eb, eb_blobs, eb_lens);
+        for (int i = 0; i < 2; ++i) {
+            payload.blobs[2 + i].assign(eb_blobs[i], eb_blobs[i] + eb_lens[i]);
+            delete[] eb_blobs[i];
+        }
+        destroy_gpu_ans_u1_workspace(enc_eb);
+    }
+    cudaFree(d_eb_v);
+    cudaFree(d_eb_u);
+    cudaFree(d_q_v);
+    cudaFree(d_q_u);
+    for (int i = 0; i < 4; ++i) payload.header.blob_len[i] = payload.blobs[i].size();
+
+    {
+        OnlineDecompressionWorkspace workspace(payload);
+        decompress_online_gpu(workspace);
+        check_cuda(cudaStreamSynchronize(workspace.stream), "finish warmup online decompression");
+    }
+    return std::chrono::duration<double>(WarmClock::now() - warm_start).count();
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -434,6 +549,10 @@ int main(int argc, char** argv)
                payload.header.anchor_stride,
                static_cast<unsigned long long>(payload.header.raw_special_count));
 
+        printf("=== GPU warmup (untimed, synthetic 256x256 payload) ===\n");
+        const double warmup_seconds = warmup_online_decompress(payload.codec);
+        printf("=== warmup done: %.6f s ===\n\n", warmup_seconds);
+
         const auto prepare_start = Clock::now();
         OnlineDecompressionWorkspace workspace(payload);
         const auto prepare_stop = Clock::now();
@@ -455,7 +574,7 @@ int main(int argc, char** argv)
                 resident_stop - resident_start).count();
         const double output_gib = payload.n * 2.0 * sizeof(float) /
                                   (1024.0 * 1024.0 * 1024.0);
-        printf("GPU_RESIDENT_DECOMPRESSION_E2E (no warmup)\n");
+        printf("GPU_RESIDENT_DECOMPRESSION_E2E (warmed up with RANDOM dataset)\n");
         printf("  boundary   : compressed device segments ready -> recovered U/V ready on GPU\n");
         printf("  wall       : %8.3f ms  (%.2f GiB/s)\n",
                resident_wall_ms, output_gib / (resident_wall_ms / 1000.0));
