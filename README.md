@@ -1,4 +1,4 @@
-# cpSZ-GPU
+# FaCTz: Fast Critical-Point and Topology-Aware GPU Compression for Scientific Vector Fields
 
 Critical-point-preserving compression for vector fields, with CPU and CUDA
 implementations.
