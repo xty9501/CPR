@@ -1,6 +1,8 @@
 #include "cucpsz_2d_format.hpp"
 #include "gpu_ans_bridge.hpp"
 #include "gpu_huffman_bridge.hpp"
+#include "gpu_lz4_bridge.hpp"
+#include "gpu_zstd_bridge.hpp"
 #include "lorenzo_tile_dim.h"
 #include "kernel/lrz/lproto.hh"
 
@@ -478,12 +480,78 @@ struct GpuDecompressionWorkspace2D {
                            "allocate V error bounds");
             }
 
+            // Storage for the un-Zstd/LZ4'd quant U/V bitstreams, kept alive
+            // only long enough for create_gpu_ans_decode_workspace()/
+            // create_gpu_huffman_decode_workspace() below to upload them --
+            // both synchronize the stream before returning. tile_eq_dEb_U/V
+            // (blobs[2]/[3]) are never Zstd/LZ4'd on the compress side, so
+            // they are always used as-is here.
+            std::array<std::vector<uint8_t>, 2> extra_decoded_storage;
             const uint8_t* h_blobs[4] = {
                 payload.blobs[0].data(), payload.blobs[1].data(),
                 payload.blobs[2].data(), payload.blobs[3].data()};
-            const size_t blob_lens[4] = {
+            size_t blob_lens[4] = {
                 payload.blobs[0].size(), payload.blobs[1].size(),
                 payload.blobs[2].size(), payload.blobs[3].size()};
+            const CucpszExtraCodec extra_codec =
+                cucpsz_extra_codec_from_flags(payload.header.flags);
+            if (extra_codec != CucpszExtraCodec::None) {
+                const uint8_t* h_extra_blobs[2] = {h_blobs[0], h_blobs[1]};
+                size_t extra_blob_lens[2] = {blob_lens[0], blob_lens[1]};
+                // Worst-case pre-Zstd/LZ4 size -- MUST match the
+                // compressor's own bound exactly
+                // (cucpsz_lossless_worst_case_bound(), shared via
+                // cucpsz_2d_format.hpp).
+                const size_t max_u2 = cucpsz_lossless_worst_case_bound(n, sizeof(uint16_t));
+                const size_t max_output_bytes[2] = {max_u2, max_u2};
+                uint8_t* d_decoded_blobs[2];
+                size_t decoded_lens[2];
+                float extra_kernel_ms = 0.0f;
+                if (extra_codec == CucpszExtraCodec::Zstd) {
+                    GpuZstdDecodeWorkspace* zstd_decode = create_gpu_zstd_decode_workspace(
+                        h_extra_blobs, extra_blob_lens, max_output_bytes, 2, stream);
+                    try {
+                        run_gpu_zstd_decompress_device(
+                            zstd_decode, d_decoded_blobs, decoded_lens, &extra_kernel_ms);
+                        for (int i = 0; i < 2; ++i) {
+                            extra_decoded_storage[i].resize(decoded_lens[i]);
+                            check_cuda(cudaMemcpy(
+                                           extra_decoded_storage[i].data(), d_decoded_blobs[i],
+                                           decoded_lens[i], cudaMemcpyDeviceToHost),
+                                       "download un-Zstd'd blob");
+                            h_blobs[i] = extra_decoded_storage[i].data();
+                            blob_lens[i] = extra_decoded_storage[i].size();
+                        }
+                    }
+                    catch (...) {
+                        destroy_gpu_zstd_decode_workspace(zstd_decode);
+                        throw;
+                    }
+                    destroy_gpu_zstd_decode_workspace(zstd_decode);
+                }
+                else {
+                    GpuLz4DecodeWorkspace* lz4_decode = create_gpu_lz4_decode_workspace(
+                        h_extra_blobs, extra_blob_lens, max_output_bytes, 2, stream);
+                    try {
+                        run_gpu_lz4_decompress_device(
+                            lz4_decode, d_decoded_blobs, decoded_lens, &extra_kernel_ms);
+                        for (int i = 0; i < 2; ++i) {
+                            extra_decoded_storage[i].resize(decoded_lens[i]);
+                            check_cuda(cudaMemcpy(
+                                           extra_decoded_storage[i].data(), d_decoded_blobs[i],
+                                           decoded_lens[i], cudaMemcpyDeviceToHost),
+                                       "download un-LZ4'd blob");
+                            h_blobs[i] = extra_decoded_storage[i].data();
+                            blob_lens[i] = extra_decoded_storage[i].size();
+                        }
+                    }
+                    catch (...) {
+                        destroy_gpu_lz4_decode_workspace(lz4_decode);
+                        throw;
+                    }
+                    destroy_gpu_lz4_decode_workspace(lz4_decode);
+                }
+            }
             if (codec == CucpszCodec::Ans) {
                 ans = create_gpu_ans_decode_workspace(
                     h_blobs, blob_lens, n, !tile_variant, stream);
@@ -847,10 +915,11 @@ int main(int argc, char** argv)
         const auto read_start = Clock::now();
         HostCompressedPayload2D payload = read_cucpsz_file(argv[1], codec);
         const auto read_stop = Clock::now();
-        printf("Decompress: codec=%s r1=%zu r2=%zu  ot_U=%u zeb_U=%u  ot_V=%u zeb_V=%u\n",
+        printf("Decompress: codec=%s r1=%zu r2=%zu  ot_U=%u zeb_U=%u  ot_V=%u zeb_V=%u  extra=%s\n",
                cucpsz_codec_name(payload.codec), payload.r1, payload.r2,
                payload.header.ot_count_U, payload.header.zeroeb_count_U,
-               payload.header.ot_count_V, payload.header.zeroeb_count_V);
+               payload.header.ot_count_V, payload.header.zeroeb_count_V,
+               cucpsz_extra_codec_name(cucpsz_extra_codec_from_flags(payload.header.flags)));
         if (payload.tile_variant) {
             printf("  tile EB payload: tile=%u  U=%zu bytes  V=%zu bytes\n",
                    payload.tile_dim, payload.blobs[2].size(), payload.blobs[3].size());

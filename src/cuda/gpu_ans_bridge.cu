@@ -273,10 +273,26 @@ struct GpuAnsU2Workspace {
     cudaEvent_t compress_start = nullptr;
     cudaEvent_t compress_stop = nullptr;
 
-    GpuAnsU2Workspace(size_t element_count, cudaStream_t user_stream)
+    // Only allocated when a caller asks to pack ANS output into GPU-resident
+    // AnsU16FieldHeader-prefixed blobs (see pack_gpu_ans_u2_device_blobs) --
+    // e.g. to feed a further GPU compression stage without a D2H+H2D round
+    // trip. Left null (zero extra memory) when nobody requests packing.
+    bool packing_enabled = false;
+    std::array<uint8_t*, 2> packed_outputs{};
+    std::array<size_t, 2> packed_capacity{};
+    // Pinned staging memory for the two AnsU16FieldHeaders, so the header
+    // H2D copy in pack_gpu_ans_u2_device_blobs() can safely be async (its
+    // source must stay alive/stable until the copy actually lands, which a
+    // plain stack variable would not guarantee).
+    AnsU16FieldHeader* h_packed_headers = nullptr;
+
+    GpuAnsU2Workspace(
+        size_t element_count, cudaStream_t user_stream,
+        bool enable_device_packing = false)
         : n(element_count),
           stride((element_count + 255) & ~size_t(255)),
-          stream(user_stream)
+          stream(user_stream),
+          packing_enabled(enable_device_packing)
     {
         try {
             check_cuda(cudaMalloc(&d_planes, stream_count * stride),
@@ -328,6 +344,23 @@ struct GpuAnsU2Workspace {
             check_cuda(cudaMalloc(
                            &d_output_sizes, stream_count * sizeof(size_t)),
                        "allocate persistent ANS output sizes");
+            if (packing_enabled) {
+                // Field U packs configs[0] (low) + configs[1] (high);
+                // field V packs configs[2] (low) + configs[3] (high).
+                for (size_t field = 0; field < 2; ++field) {
+                    const size_t low_index = 2 * field;
+                    const size_t high_index = low_index + 1;
+                    packed_capacity[field] = sizeof(AnsU16FieldHeader) +
+                        configs[low_index].max_compressed_buffer_size +
+                        configs[high_index].max_compressed_buffer_size;
+                    check_cuda(cudaMalloc(
+                                   &packed_outputs[field], packed_capacity[field]),
+                               "allocate persistent ANS packed blob");
+                }
+                check_cuda(cudaMallocHost(
+                               &h_packed_headers, 2 * sizeof(AnsU16FieldHeader)),
+                           "allocate persistent ANS packed-header staging");
+            }
             check_cuda(cudaEventCreate(&split_start), "create ANS split start event");
             check_cuda(cudaEventCreate(&split_stop), "create ANS split stop event");
             check_cuda(cudaEventCreate(&compress_start), "create ANS compression start event");
@@ -355,6 +388,12 @@ struct GpuAnsU2Workspace {
             if (output) cudaFree(output);
             output = nullptr;
         }
+        for (auto& packed : packed_outputs) {
+            if (packed) cudaFree(packed);
+            packed = nullptr;
+        }
+        if (h_packed_headers) cudaFreeHost(h_packed_headers);
+        h_packed_headers = nullptr;
         if (manager) manager->deallocate_gpu_mem();
         configs.clear();
         manager.reset();
@@ -598,9 +637,11 @@ struct GpuAnsDecodeWorkspace {
     }
 };
 
-GpuAnsU2Workspace* create_gpu_ans_u2_workspace(size_t n, void* stream)
+GpuAnsU2Workspace* create_gpu_ans_u2_workspace(
+    size_t n, void* stream, bool enable_zstd_packing)
 {
-    return new GpuAnsU2Workspace(n, reinterpret_cast<cudaStream_t>(stream));
+    return new GpuAnsU2Workspace(
+        n, reinterpret_cast<cudaStream_t>(stream), enable_zstd_packing);
 }
 
 GpuAnsU1Workspace* create_gpu_ans_u1_workspace(size_t n, void* stream)
@@ -758,6 +799,62 @@ void download_gpu_ans_u2_arrays(
     }
 }
 
+void pack_gpu_ans_u2_device_blobs(
+    GpuAnsU2Workspace* workspace,
+    uint8_t* out_d_blobs[2], size_t out_lens[2])
+{
+    if (!workspace) throw std::invalid_argument("ANS workspace is null");
+    if (!workspace->packing_enabled) {
+        throw std::runtime_error(
+            "ANS workspace was not constructed with device-blob packing enabled");
+    }
+
+    std::array<size_t, GpuAnsU2Workspace::stream_count> compressed_sizes{};
+    check_cuda(cudaMemcpy(
+                   compressed_sizes.data(), workspace->d_output_sizes,
+                   compressed_sizes.size() * sizeof(size_t),
+                   cudaMemcpyDeviceToHost),
+               "download persistent ANS output sizes");
+    for (size_t i = 0; i < compressed_sizes.size(); ++i) {
+        check_nvcomp(*workspace->configs[i].get_status(), "ANS compression");
+        if (compressed_sizes[i] > workspace->configs[i].max_compressed_buffer_size) {
+            throw std::runtime_error("ANS returned an invalid compressed size");
+        }
+    }
+
+    for (size_t field = 0; field < 2; ++field) {
+        const size_t low_index = 2 * field;
+        const size_t high_index = low_index + 1;
+        AnsU16FieldHeader& header = workspace->h_packed_headers[field];
+        header = AnsU16FieldHeader{};
+        std::memcpy(header.magic, kAnsU16ZigzagMagic, sizeof(header.magic));
+        header.element_count = workspace->n;
+        header.low_blob_bytes = compressed_sizes[low_index];
+        header.high_blob_bytes = compressed_sizes[high_index];
+        out_lens[field] = sizeof(header) + compressed_sizes[low_index] +
+                          compressed_sizes[high_index];
+        if (out_lens[field] > workspace->packed_capacity[field]) {
+            throw std::runtime_error("ANS packed blob exceeds preallocated buffer");
+        }
+        uint8_t* dst = workspace->packed_outputs[field];
+        check_cuda(cudaMemcpyAsync(
+                       dst, &header, sizeof(header),
+                       cudaMemcpyHostToDevice, workspace->stream),
+                   "upload ANS packed blob header");
+        check_cuda(cudaMemcpyAsync(
+                       dst + sizeof(header), workspace->outputs[low_index],
+                       compressed_sizes[low_index],
+                       cudaMemcpyDeviceToDevice, workspace->stream),
+                   "pack ANS low-byte stream");
+        check_cuda(cudaMemcpyAsync(
+                       dst + sizeof(header) + compressed_sizes[low_index],
+                       workspace->outputs[high_index], compressed_sizes[high_index],
+                       cudaMemcpyDeviceToDevice, workspace->stream),
+                   "pack ANS high-byte stream");
+        out_d_blobs[field] = dst;
+    }
+}
+
 void run_gpu_ans_u1_arrays_device(
     GpuAnsU1Workspace* workspace,
     const uint8_t* eq_U, const uint8_t* eq_V,
@@ -802,6 +899,27 @@ void download_gpu_ans_u1_arrays(
         copy_device_blob(
             workspace->outputs[i], compressed_sizes[i],
             out_h_blobs[i], out_lens[i]);
+    }
+}
+
+void get_gpu_ans_u1_device_blobs(
+    GpuAnsU1Workspace* workspace,
+    uint8_t* out_d_blobs[2], size_t out_lens[2])
+{
+    if (!workspace) throw std::invalid_argument("ANS U1 workspace is null");
+    std::array<size_t, GpuAnsU1Workspace::stream_count> compressed_sizes{};
+    check_cuda(cudaMemcpy(
+                   compressed_sizes.data(), workspace->d_output_sizes,
+                   compressed_sizes.size() * sizeof(size_t),
+                   cudaMemcpyDeviceToHost),
+               "download persistent ANS U1 output sizes");
+    for (size_t i = 0; i < compressed_sizes.size(); ++i) {
+        check_nvcomp(*workspace->configs[i].get_status(), "ANS U1 compression");
+        if (compressed_sizes[i] > workspace->configs[i].max_compressed_buffer_size) {
+            throw std::runtime_error("ANS U1 returned an invalid compressed size");
+        }
+        out_d_blobs[i] = workspace->outputs[i];
+        out_lens[i] = compressed_sizes[i];
     }
 }
 

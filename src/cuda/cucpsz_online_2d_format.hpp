@@ -11,6 +11,13 @@ constexpr uint32_t kOnlineFormatVersion = 1;
 constexpr uint32_t kOnlineQuantRadius = 4096;
 constexpr uint8_t kOnlineLandSentinel = 255;
 
+// `flags` (low 2 bits: CucpszExtraCodec, defined in cucpsz_2d_format.hpp)
+// was already present and always zero, so using it is fully backward
+// compatible: the field itself doesn't change the header's size or layout,
+// and CucpszExtraCodec::Zstd's value (1) matches this field's original
+// single-bit "zstd enabled" meaning exactly. When the value is non-None,
+// blob_len[0..3] hold the extra codec's compressed byte counts instead of
+// raw ans/hf output sizes.
 struct CucpszOnlineHeader {
     char magic[8];
     uint32_t version;

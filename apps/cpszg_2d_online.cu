@@ -1,6 +1,8 @@
 #include "cucpsz_online_2d_format.hpp"
 #include "gpu_ans_bridge.hpp"
 #include "gpu_huffman_bridge.hpp"
+#include "gpu_lz4_bridge.hpp"
+#include "gpu_zstd_bridge.hpp"
 #include "online_cp_kernels.cuh"
 
 #include <cub/cub.cuh>
@@ -83,6 +85,10 @@ struct OnlineCompressionWorkspace {
     GpuHuffmanU2Workspace* hf_u2 = nullptr;
     GpuHuffmanU1Workspace* hf_u1 = nullptr;
 
+    CucpszExtraCodec extra_codec = CucpszExtraCodec::None;
+    GpuZstdEncodeWorkspace* zstd = nullptr;
+    GpuLz4EncodeWorkspace* lz4 = nullptr;
+
     // Distinct pairs per pre-codec stage so both can be recorded back-to-back
     // without an intermediate cudaEventSynchronize; elapsed times are read
     // once, after the codec stage has already forced the stream to drain.
@@ -95,10 +101,11 @@ struct OnlineCompressionWorkspace {
 
     OnlineCompressionWorkspace(
         size_t rows, size_t cols, CucpszCodec selected_codec,
-        uint32_t selected_anchor_stride)
+        uint32_t selected_anchor_stride,
+        CucpszExtraCodec selected_extra_codec = CucpszExtraCodec::None)
         : r1(rows), r2(cols), n(rows * cols),
           word_count((n + 31) / 32), codec(selected_codec),
-          anchor_stride(selected_anchor_stride)
+          anchor_stride(selected_anchor_stride), extra_codec(selected_extra_codec)
     {
         if (rows == 0 || cols == 0 || rows > SIZE_MAX / cols ||
             !online_anchor_stride_is_valid(anchor_stride)) {
@@ -137,13 +144,25 @@ struct OnlineCompressionWorkspace {
             check_cuda(cudaEventCreate(&stage2_stop), "create online stage2 stop event");
             check_cuda(cudaEventCreate(&e2e_start), "create online E2E start event");
             check_cuda(cudaEventCreate(&e2e_stop), "create online E2E stop event");
+            const bool needs_packing = extra_codec != CucpszExtraCodec::None;
             if (codec == CucpszCodec::Ans) {
-                ans_u2 = create_gpu_ans_u2_workspace(n, stream);
+                ans_u2 = create_gpu_ans_u2_workspace(n, stream, needs_packing);
                 ans_u1 = create_gpu_ans_u1_workspace(n, stream);
             }
             else {
                 hf_u2 = create_gpu_huffman_u2_workspace(n);
                 hf_u1 = create_gpu_huffman_u1_workspace(n);
+            }
+            if (needs_packing) {
+                const size_t max_u2 = cucpsz_lossless_worst_case_bound(n, sizeof(uint16_t));
+                const size_t max_u1 = cucpsz_lossless_worst_case_bound(n, sizeof(uint8_t));
+                const size_t max_input_bytes[4] = {max_u2, max_u2, max_u1, max_u1};
+                if (extra_codec == CucpszExtraCodec::Zstd) {
+                    zstd = create_gpu_zstd_encode_workspace(max_input_bytes, 4, stream);
+                }
+                else {
+                    lz4 = create_gpu_lz4_encode_workspace(max_input_bytes, 4, stream);
+                }
             }
         }
         catch (...) {
@@ -158,6 +177,13 @@ struct OnlineCompressionWorkspace {
 
     void release()
     {
+        // Must be destroyed before `stream` below (nvcomp::ZstdManager/
+        // LZ4Manager, like ANSManager, must not outlive the CUDA stream
+        // they were bound to).
+        if (zstd) destroy_gpu_zstd_encode_workspace(zstd);
+        zstd = nullptr;
+        if (lz4) destroy_gpu_lz4_encode_workspace(lz4);
+        lz4 = nullptr;
         if (ans_u1) destroy_gpu_ans_u1_workspace(ans_u1);
         if (ans_u2) destroy_gpu_ans_u2_workspace(ans_u2);
         if (hf_u1) destroy_gpu_huffman_u1_workspace(hf_u1);
@@ -336,6 +362,49 @@ void compress_online_gpu(
         std::chrono::steady_clock::now() - codec_start).count();
     result.max_pwr_eb = max_pwr_eb;
 
+    // Optional second-stage nvCOMP Zstd/LZ4 pass over the four already
+    // entropy-coded blobs. Runs on the same "4 device blobs" shape for both
+    // codecs and either extra compressor, overwriting result.hf_device_blobs/
+    // hf_lens with the compressed output so download_and_write() has one
+    // uniform representation to read from once this stage is enabled,
+    // regardless of the underlying entropy codec.
+    float extra_kernel_ms = 0.0f;
+    const auto extra_start = std::chrono::steady_clock::now();
+    if (workspace.extra_codec != CucpszExtraCodec::None) {
+        const uint8_t* codec_blobs[4];
+        size_t codec_blob_lens[4];
+        if (workspace.codec == CucpszCodec::Ans) {
+            uint8_t* u2_blobs[2];
+            size_t u2_lens[2];
+            pack_gpu_ans_u2_device_blobs(workspace.ans_u2, u2_blobs, u2_lens);
+            uint8_t* u1_blobs[2];
+            size_t u1_lens[2];
+            get_gpu_ans_u1_device_blobs(workspace.ans_u1, u1_blobs, u1_lens);
+            codec_blobs[0] = u2_blobs[0]; codec_blobs[1] = u2_blobs[1];
+            codec_blobs[2] = u1_blobs[0]; codec_blobs[3] = u1_blobs[1];
+            codec_blob_lens[0] = u2_lens[0]; codec_blob_lens[1] = u2_lens[1];
+            codec_blob_lens[2] = u1_lens[0]; codec_blob_lens[3] = u1_lens[1];
+        }
+        else {
+            for (int i = 0; i < 4; ++i) {
+                codec_blobs[i] = result.hf_device_blobs[i];
+                codec_blob_lens[i] = result.hf_lens[i];
+            }
+        }
+        if (workspace.extra_codec == CucpszExtraCodec::Zstd) {
+            run_gpu_zstd_compress_device(
+                workspace.zstd, codec_blobs, codec_blob_lens, 4,
+                result.hf_device_blobs, result.hf_lens, &extra_kernel_ms);
+        }
+        else {
+            run_gpu_lz4_compress_device(
+                workspace.lz4, codec_blobs, codec_blob_lens, 4,
+                result.hf_device_blobs, result.hf_lens, &extra_kernel_ms);
+        }
+    }
+    const float extra_wall_ms = std::chrono::duration<float, std::milli>(
+        std::chrono::steady_clock::now() - extra_start).count();
+
     // The codec call above blocks internally (ANS's compress() and Huffman's
     // encode_timed both self-sync), so the whole stream — including the two
     // pre-codec stages recorded earlier — is guaranteed complete here.
@@ -346,9 +415,11 @@ void compress_online_gpu(
                    &special_pack_ms, workspace.stage2_start, workspace.stage2_stop),
                "measure online special pack");
 
-    const float kernel_total = online_levels_ms + special_pack_ms + codec_kernel_ms;
+    const float kernel_total = online_levels_ms + special_pack_ms +
+                               codec_kernel_ms + extra_kernel_ms;
     const double input_gib = workspace.n * 2.0 * sizeof(float) /
                              (1024.0 * 1024.0 * 1024.0);
+    const char* extra_name = cucpsz_extra_codec_name(workspace.extra_codec);
     printf("COMPRESS_TIME (GPU kernels only)\n");
     printf("  online_levels: %8.3f ms  (anchors + hierarchical H/V/center phases)\n",
            online_levels_ms);
@@ -357,11 +428,21 @@ void compress_online_gpu(
     printf("  %-13s: %8.3f ms  (four online symbol streams)\n",
            workspace.codec == CucpszCodec::Ans ? "ans" : "huffman",
            codec_kernel_ms);
+    if (workspace.extra_codec != CucpszExtraCodec::None) {
+        printf("  %-13s: %8.3f ms  (nvCOMP %s over the four codec blobs)\n",
+               extra_name, extra_kernel_ms, extra_name);
+    }
     printf("  total        : %8.3f ms  (%.2f GiB/s)\n",
            kernel_total, input_gib / (kernel_total / 1000.0));
-    printf("  %s-E2E      : %8.3f ms  (codec call wall; kernels already in total)\n\n",
+    printf("  %s-E2E      : %8.3f ms  (codec call wall; kernels already in total)\n",
            workspace.codec == CucpszCodec::Ans ? "ans" : "huffman",
            codec_wall_ms);
+    if (workspace.extra_codec != CucpszExtraCodec::None) {
+        const std::string extra_e2e_label = std::string(extra_name) + "-E2E";
+        printf("  %-13s: %8.3f ms  (%s call wall; kernel already in total)\n",
+               extra_e2e_label.c_str(), extra_wall_ms, extra_name);
+    }
+    printf("\n");
 }
 
 struct WriteTimes {
@@ -387,11 +468,16 @@ WriteTimes download_and_write(
     if (raw_count > workspace.n) {
         throw std::runtime_error("Invalid online raw count");
     }
-    if (workspace.codec == CucpszCodec::Ans) {
+    const bool extra_codec_enabled = workspace.extra_codec != CucpszExtraCodec::None;
+    if (!extra_codec_enabled && workspace.codec == CucpszCodec::Ans) {
         download_gpu_ans_u2_arrays(workspace.ans_u2, blobs, blob_lens);
         download_gpu_ans_u1_arrays(workspace.ans_u1, blobs + 2, blob_lens + 2);
     }
     else {
+        // Huffman output, or any Zstd/LZ4-wrapped codec output, already
+        // lives in result.hf_device_blobs/hf_lens -- compress_online_gpu()
+        // overwrites these with the compressed blobs when an extra codec is
+        // enabled, regardless of the underlying entropy codec.
         for (int i = 0; i < 4; ++i) {
             blob_lens[i] = result.hf_lens[i];
             blobs[i] = new uint8_t[blob_lens[i] ? blob_lens[i] : 1];
@@ -399,7 +485,7 @@ WriteTimes download_and_write(
                 check_cuda(cudaMemcpy(
                                blobs[i], result.hf_device_blobs[i], blob_lens[i],
                                cudaMemcpyDeviceToHost),
-                           "download online Huffman blob");
+                           "download online codec blob");
             }
         }
     }
@@ -426,6 +512,7 @@ WriteTimes download_and_write(
     header.max_pwr_eb = result.max_pwr_eb;
     header.anchor_stride = workspace.anchor_stride;
     header.quant_radius = kOnlineQuantRadius;
+    header.flags = cucpsz_flags_with_extra_codec(0u, workspace.extra_codec);
     header.raw_special_count = raw_count;
     for (int i = 0; i < 4; ++i) header.blob_len[i] = blob_lens[i];
 
@@ -463,7 +550,7 @@ WriteTimes download_and_write(
 // real, timed compression. This absorbs CUDA context init, kernel/module
 // JIT, and GPU clock ramp-up so GPU_RESIDENT_E2E reflects steady-state
 // throughput instead of first-launch cold start.
-double warmup_online_compress(CucpszCodec codec)
+double warmup_online_compress(CucpszCodec codec, CucpszExtraCodec extra_codec)
 {
     using WarmClock = std::chrono::steady_clock;
     const auto warm_start = WarmClock::now();
@@ -476,7 +563,8 @@ double warmup_online_compress(CucpszCodec codec)
         h_v[i] = 1.0f + 0.5f * cosf(static_cast<float>(i) * 0.053f);
     }
     {
-        OnlineCompressionWorkspace workspace(warm_r1, warm_r2, codec, warm_anchor_stride);
+        OnlineCompressionWorkspace workspace(
+            warm_r1, warm_r2, codec, warm_anchor_stride, extra_codec);
         check_cuda(cudaMemcpyAsync(
                        workspace.d_u, h_u.data(), warm_n * sizeof(float),
                        cudaMemcpyHostToDevice, workspace.stream),
@@ -499,9 +587,23 @@ double warmup_online_compress(CucpszCodec codec)
 
 int main(int argc, char** argv)
 {
-    if (argc < 6 || argc > 8) {
+    if (argc < 6 || argc > 9) {
         fprintf(stderr,
-                "Usage: %s U.bin V.bin r1 r2 max_relative_eb [hf|ans] [anchor_stride]\n",
+                "Usage: %s U.bin V.bin r1 r2 max_relative_eb [hf|ans] "
+                "[anchor_stride] [zstd|lz4]\n",
+                argv[0]);
+        return 1;
+    }
+    // "zstd"/"lz4" is a trailing keyword: strip it off the end (if present)
+    // before parsing the fixed-position codec/anchor_stride arguments, so it
+    // works whether or not anchor_stride was also given.
+    CucpszExtraCodec extra_codec = CucpszExtraCodec::None;
+    if (parse_cucpsz_extra_codec(argv[argc - 1], extra_codec)) --argc;
+
+    if (argc > 8) {
+        fprintf(stderr,
+                "Usage: %s U.bin V.bin r1 r2 max_relative_eb [hf|ans] "
+                "[anchor_stride] [zstd|lz4]\n",
                 argv[0]);
         return 1;
     }
@@ -527,7 +629,7 @@ int main(int argc, char** argv)
     float* host_v = nullptr;
     try {
         printf("=== GPU warmup (untimed, synthetic 256x256 field) ===\n");
-        const double warmup_seconds = warmup_online_compress(codec);
+        const double warmup_seconds = warmup_online_compress(codec, extra_codec);
         printf("=== warmup done: %.6f s ===\n\n", warmup_seconds);
 
         const auto read_start = Clock::now();
@@ -536,7 +638,7 @@ int main(int argc, char** argv)
         const auto read_stop = Clock::now();
 
         const auto prepare_start = Clock::now();
-        OnlineCompressionWorkspace workspace(r1, r2, codec, anchor_stride);
+        OnlineCompressionWorkspace workspace(r1, r2, codec, anchor_stride, extra_codec);
         check_cuda(cudaMemcpyAsync(
                        workspace.d_u, host_u, n * sizeof(float),
                        cudaMemcpyHostToDevice, workspace.stream),
@@ -551,8 +653,9 @@ int main(int argc, char** argv)
         free(host_u); host_u = nullptr;
         free(host_v); host_v = nullptr;
 
-        printf("start Online Compression (codec=%s, anchor=%u)\n",
-               cucpsz_codec_name(codec), anchor_stride);
+        printf("start Online Compression (codec=%s, anchor=%u, extra=%s)\n",
+               cucpsz_codec_name(codec), anchor_stride,
+               cucpsz_extra_codec_name(extra_codec));
         OnlineCompressedResult result;
         check_cuda(cudaEventRecord(workspace.e2e_start, workspace.stream),
                    "record online compression E2E start");

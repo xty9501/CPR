@@ -33,6 +33,8 @@ add_library(
   STATIC
   gpu_ans_bridge.cu
   gpu_huffman_bridge.cu
+  gpu_zstd_bridge.cu
+  gpu_lz4_bridge.cu
 )
 
 target_link_libraries(
